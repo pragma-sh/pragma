@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.8.0](https://github.com/pragma-sh/pragma/compare/constants-v1.7.0...constants-v1.8.0) (2026-11-28)
+
+
+### Features
+
+* **constants:** add CI watch record type and fix-attempt cap ([093c30a](https://github.com/pragma-sh/pragma/commit/093c30adad1f8160b448eec86d7d740d54c67d30))
+
+
+### Bug Fixes
+
+* **computer:** give dev/ad hoc helper a distinct macOS bundle identity ([9e52663](https://github.com/pragma-sh/pragma/commit/9e52663fd2178a485004ccd78121c128af888ab8))
+* **computer:** give the dev helper a distinct bundle identity ([9efee56](https://github.com/pragma-sh/pragma/commit/9efee5659a8468836a364cc1361d07e9cd84f409))
+* **pragma:** harden CI watches against stale merges, polls, and project switches ([8545994](https://github.com/pragma-sh/pragma/commit/8545994fe8aac6f5579d4f86fc29b57c042dcce4))
+
 ## [1.7.0](https://github.com/pragma-sh/pragma/compare/constants-v1.6.0...constants-v1.7.0) (2026-11-23)
 
 
