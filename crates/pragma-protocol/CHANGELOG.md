@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.9.0](https://github.com/pragma-sh/pragma/compare/pragma-protocol-v1.8.0...pragma-protocol-v1.9.0) (2026-11-29)
+
+
+### Miscellaneous Chores
+
+* **pragma-protocol:** Synchronize desktop versions
+
 ## [1.8.0](https://github.com/pragma-sh/pragma/compare/pragma-protocol-v1.7.0...pragma-protocol-v1.8.0) (2026-11-28)
 
 

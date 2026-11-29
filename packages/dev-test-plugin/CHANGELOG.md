@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.3.4](https://github.com/pragma-sh/pragma/compare/dev-test-plugin-v1.3.3...dev-test-plugin-v1.3.4) (2026-11-29)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @pragma-sh/constants bumped to 1.9.0
+    * @pragma-sh/plugin bumped to 1.9.0
+    * @pragma-sh/sdk bumped to 1.9.0
+
 ## [1.3.3](https://github.com/pragma-sh/pragma/compare/dev-test-plugin-v1.3.2...dev-test-plugin-v1.3.3) (2026-11-28)
 
 
