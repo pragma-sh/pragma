@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 use thiserror::Error;
 
 use crate::sidecar::run_oneshot;
+use crate::sidecar::supervise::lock;
 
 /// Filename, beside the socket, holding the GitHub token.
 const TOKEN_FILE_NAME: &str = "github-token";
@@ -39,8 +40,6 @@ pub enum GithubError {
     NotAuthenticated,
     #[error("github operation failed: {0}")]
     Operation(String),
-    #[error("lock poisoned")]
-    LockPoisoned,
 }
 
 /// A publish that already happened, so a retry replays it instead of repeating it.
@@ -192,7 +191,7 @@ impl GithubHost {
     /// creating twice would open a second pull request.
     fn publish_pull_request(&self, payload: &Value) -> Result<Value, GithubError> {
         let request_id = required_str(payload, "requestId")?;
-        if let Some(existing) = self.completed_publish(&request_id)? {
+        if let Some(existing) = self.completed_publish(&request_id) {
             return Ok(json!({ "pullRequest": existing }));
         }
         let root = required_str(payload, "root")?;
@@ -232,7 +231,7 @@ impl GithubHost {
         let pull_request = value.get("pullRequest").cloned().ok_or_else(|| {
             GithubError::Operation("sidecar returned no pull request".to_string())
         })?;
-        self.record_publish(&request_id, &pull_request)?;
+        self.record_publish(&request_id, &pull_request);
         Ok(json!({ "pullRequest": pull_request }))
     }
 
@@ -269,32 +268,24 @@ impl GithubHost {
         }
     }
 
-    fn completed_publish(&self, request_id: &str) -> Result<Option<Value>, GithubError> {
-        let completed = self
-            .completed
-            .lock()
-            .map_err(|_| GithubError::LockPoisoned)?;
-        Ok(completed
+    fn completed_publish(&self, request_id: &str) -> Option<Value> {
+        lock(&self.completed)
             .iter()
             .find(|entry| entry.request_id == request_id)
-            .and_then(|entry| serde_json::to_value(&entry.pull_request).ok()))
+            .and_then(|entry| serde_json::to_value(&entry.pull_request).ok())
     }
 
-    fn record_publish(&self, request_id: &str, pull_request: &Value) -> Result<(), GithubError> {
+    fn record_publish(&self, request_id: &str, pull_request: &Value) {
         let Ok(parsed) = serde_json::from_value::<GitHubPullRequest>(pull_request.clone()) else {
-            return Ok(());
+            return;
         };
-        let mut completed = self
-            .completed
-            .lock()
-            .map_err(|_| GithubError::LockPoisoned)?;
+        let mut completed = lock(&self.completed);
         completed.push(CompletedPublish {
             request_id: request_id.to_string(),
             pull_request: parsed,
         });
         let overflow = completed.len().saturating_sub(COMPLETED_LIMIT);
         completed.drain(..overflow);
-        Ok(())
     }
 
     /// Runs the sidecar with the token in its environment.

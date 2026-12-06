@@ -6195,6 +6195,7 @@ dependencies = [
 name = "pragma-client"
 version = "1.8.0"
 dependencies = [
+ "chrono",
  "pragma-constants",
  "pragma-platform",
  "pragma-protocol",
@@ -6311,6 +6312,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 

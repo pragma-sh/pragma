@@ -28,6 +28,26 @@ import type { PragmaClient } from "@pragma-sh/sdk";
 const OPTIONS_BUDGET_MS = 10_000;
 
 /**
+ * How long one agent's async model provider may take before the catalog stops
+ * waiting for it. Providers shell out to host CLIs through the gateway's `exec`
+ * RPC, which has no timeout of its own, so one hung CLI used to hold the whole
+ * catalog (and every load queued behind it) forever. An overrun falls back to
+ * a late result from an earlier load, else the agent's last-good entry, and
+ * finishes in the background so a follow-up publish can carry it.
+ */
+const MODELS_BUDGET_MS = 10_000;
+
+/** Model lists that finished after their budget, keyed like {@link lateOptions}. */
+const lateModels = new Map<string, AgentModelEntry[]>();
+
+/**
+ * Model provider calls still running, keyed like {@link lateOptions}. A load
+ * joins a call already in progress instead of starting another, so a CLI that
+ * hangs costs one stuck process per agent rather than one per reload.
+ */
+const inflightModels = new Map<string, Promise<AgentModelEntry[]>>();
+
+/**
  * Options that finished resolving after their budget, keyed by root + agent id.
  * The work is not cancelled, so its result is kept for the next catalog load
  * rather than thrown away — a tool that is slow under full-catalog contention
@@ -85,11 +105,25 @@ export interface CatalogResult {
   catalog: AgentCatalog;
   assets: Record<string, IconAsset>;
   /**
-   * Present when some agent's options overran their budget and the catalog used
-   * a fallback; settles once that work finishes. A load run afterwards picks the
-   * finished options up, so the host can republish them.
+   * Present when some agent's options or models overran their budget and the
+   * catalog used a fallback; settles once that work finishes. A load run
+   * afterwards picks the finished results up, so the host can republish them.
    */
   pending?: Promise<void>;
+  /**
+   * How many agents failed to resolve in this assembly (and were reused from
+   * the last-good catalog or skipped). The host retries a degraded catalog
+   * with backoff instead of treating it as settled for good.
+   */
+  failures?: number;
+}
+
+/** Per-assembly time budgets, in milliseconds. */
+export interface CatalogBudgets {
+  /** Modes, permission modes, and slash commands. */
+  optionsMs?: number;
+  /** An async model provider. */
+  modelsMs?: number;
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -138,15 +172,25 @@ export async function resolveModels(
  * falls back to the agent's entry in `previous` (the last successful catalog)
  * when one exists — a transient model-provider hiccup must not drop the agent
  * from the catalog — and only skips the agent when there is no last-good
- * entry, never failing the whole catalog.
+ * entry, never failing the whole catalog. A provider that overruns its
+ * budget is such a failure too: one hung CLI never holds the catalog back.
+ * `budgets` is the options budget in ms, or both budgets; the result's
+ * `failures` counts the agents that did not resolve.
  */
 export async function assembleCatalog(
   plugins: ResolvedPlugin[],
   ctx: PluginContext | ((plugin: ResolvedPlugin) => PluginContext),
   onError: (pluginId: string, agentId: string, error: unknown) => void = () => {},
   previous?: CatalogResult,
-  optionsBudgetMs: number = OPTIONS_BUDGET_MS,
+  budgets: number | CatalogBudgets = {},
 ): Promise<CatalogResult> {
+  const { optionsMs = OPTIONS_BUDGET_MS, modelsMs = MODELS_BUDGET_MS } =
+    typeof budgets === "number" ? { optionsMs: budgets } : budgets;
+  let failures = 0;
+  const reportError = (pluginId: string, agentId: string, error: unknown): void => {
+    failures += 1;
+    onError(pluginId, agentId, error);
+  };
   // A project-scoped plugin's model provider must resolve against the project
   // it was contributed by, not against whichever root happens to be first in
   // the registered list — that is how one project's `.pragma/config.json`
@@ -162,12 +206,13 @@ export async function assembleCatalog(
       const fallback = lastGoodAgent(previous, qualifiedAgentId(plugin.pluginId, agent.id));
       try {
         const resolved = await catalogAgent(agent, plugin, contextFor(plugin), assets, {
-          budgetMs: optionsBudgetMs,
+          budgetMs: optionsMs,
+          modelsBudgetMs: modelsMs,
           fallback,
           overdue,
         });
         if (resolved.models.length === 0 && fallback && fallback.models.length > 0) {
-          onError(
+          reportError(
             plugin.pluginId,
             agent.id,
             new Error("model provider returned no models; reusing last-good catalog entry"),
@@ -176,7 +221,7 @@ export async function assembleCatalog(
         }
         return resolved;
       } catch (error) {
-        onError(plugin.pluginId, agent.id, error);
+        reportError(plugin.pluginId, agent.id, error);
         return fallback ? adoptFallback(fallback, previous, assets) : null;
       }
     }),
@@ -184,7 +229,7 @@ export async function assembleCatalog(
   const agents = resolvedAgents.filter((agent): agent is CatalogAgent => agent !== null);
   const pending =
     overdue.length > 0 ? Promise.allSettled(overdue).then(() => undefined) : undefined;
-  return { catalog: { agents }, assets, ...(pending ? { pending } : {}) };
+  return { catalog: { agents }, assets, failures, ...(pending ? { pending } : {}) };
 }
 
 /** The agent's entry in the last successfully assembled catalog, if any. */
@@ -231,7 +276,7 @@ async function catalogAgent(
   budget: OptionsBudget,
 ): Promise<CatalogAgent> {
   const [models, options] = await Promise.all([
-    resolveModels(agent, ctx),
+    resolveModelsWithinBudget(agent, plugin, ctx, budget),
     resolveOptionsWithinBudget(agent, plugin, ctx, budget),
   ]);
   const icon = catalogIcon(agent, plugin.dir, assets);
@@ -259,10 +304,67 @@ async function catalogAgent(
 /** How long an agent's options may take, and where to fall back and report overruns. */
 interface OptionsBudget {
   budgetMs: number;
+  /** How long an async model provider may take. */
+  modelsBudgetMs: number;
   /** The agent's last-good catalog entry. */
   fallback: CatalogAgent | undefined;
   /** Collects option work that overran its budget. */
   overdue: Promise<unknown>[];
+}
+
+/** Thrown when an agent's model provider overran its budget with nothing to fall back on. */
+export class ModelsOverdueError extends Error {
+  constructor(ms: number) {
+    super(`model provider did not answer within ${ms}ms; it keeps running in the background`);
+    this.name = "ModelsOverdueError";
+  }
+}
+
+/**
+ * The agent's models. A static list returns at once; an async provider gets
+ * the models budget, after which a late result from an earlier load is used,
+ * or — with none — {@link ModelsOverdueError} lets the caller reuse the
+ * agent's last-good entry. The provider keeps running and is joined, not
+ * restarted, by later loads while it is still in flight.
+ */
+async function resolveModelsWithinBudget(
+  agent: AgentDefinition,
+  plugin: ResolvedPlugin,
+  ctx: PluginContext,
+  budget: OptionsBudget,
+): Promise<AgentModelEntry[]> {
+  if (typeof agent.models !== "function") return agent.models;
+  const key = `${plugin.root}\0${qualifiedAgentId(plugin.pluginId, agent.id)}`;
+  let work = inflightModels.get(key);
+  if (!work) {
+    const started = resolveModels(agent, ctx);
+    work = started;
+    inflightModels.set(key, started);
+    void started.then(
+      (models) => {
+        lateModels.set(key, models);
+        inflightModels.delete(key);
+        return undefined;
+      },
+      () => {
+        inflightModels.delete(key);
+        return undefined;
+      },
+    );
+  }
+  const overdue = Symbol("overdue");
+  const result = await withinBudget<AgentModelEntry[] | typeof overdue>(
+    work,
+    budget.modelsBudgetMs,
+    () => {
+      budget.overdue.push(work);
+      return overdue;
+    },
+  );
+  if (result !== overdue) return result;
+  const late = lateModels.get(key);
+  if (late) return late;
+  throw new ModelsOverdueError(budget.modelsBudgetMs);
 }
 
 /**

@@ -1,7 +1,5 @@
 use std::fs;
 use std::path::Path;
-use std::thread;
-use std::time::Duration;
 
 use pragma_client::request_subscribe;
 use pragma_constants::{
@@ -13,6 +11,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::error::{AppError, AppResult};
 use crate::pty::PtyClient;
+use crate::reconnect::Link;
 
 const AUTOMATION_PENDING_EVENT: &str = "pragma:automation-pending";
 const AUTOMATIONS_CHANGED_EVENT: &str = "pragma:automations-changed";
@@ -108,18 +107,11 @@ pub fn write_automation_source(
 pub fn start(app: AppHandle, client: PtyClient) {
     let pending_app = app.clone();
     let pending_client = client.clone();
-    thread::spawn(move || loop {
-        if let Err(error) = subscribe_pending_once(&pending_app, &pending_client) {
-            log::warn!("automation pending bridge disconnected: {error}");
-            thread::sleep(Duration::from_millis(500));
-        }
+    crate::reconnect::spawn_supervised("automation pending bridge", move |link| {
+        subscribe_pending_once(&pending_app, &pending_client, link)
     });
-
-    thread::spawn(move || loop {
-        if let Err(error) = subscribe_changed_once(&app, &client) {
-            log::warn!("automations changed bridge disconnected: {error}");
-            thread::sleep(Duration::from_millis(500));
-        }
+    crate::reconnect::spawn_supervised("automations changed bridge", move |link| {
+        subscribe_changed_once(&app, &client, link)
     });
 }
 
@@ -182,10 +174,11 @@ fn write_source_path(path_string: String, contents: &str) -> AppResult<()> {
     Ok(())
 }
 
-fn subscribe_pending_once(app: &AppHandle, pty: &PtyClient) -> Result<(), String> {
+fn subscribe_pending_once(app: &AppHandle, pty: &PtyClient, link: &mut Link) -> Result<(), String> {
     subscribe_once(
         app,
         pty,
+        link,
         ProtocolEventKind::AutomationPending,
         |app, payload| {
             if let Ok(items) = serde_json::from_value::<Vec<AutomationInfo>>(payload.clone()) {
@@ -203,10 +196,11 @@ fn subscribe_pending_once(app: &AppHandle, pty: &PtyClient) -> Result<(), String
     )
 }
 
-fn subscribe_changed_once(app: &AppHandle, pty: &PtyClient) -> Result<(), String> {
+fn subscribe_changed_once(app: &AppHandle, pty: &PtyClient, link: &mut Link) -> Result<(), String> {
     subscribe_once(
         app,
         pty,
+        link,
         ProtocolEventKind::AutomationsChanged,
         |app, payload| {
             let value = payload
@@ -223,6 +217,7 @@ fn subscribe_changed_once(app: &AppHandle, pty: &PtyClient) -> Result<(), String
 fn subscribe_once(
     app: &AppHandle,
     pty: &PtyClient,
+    link: &mut Link,
     event: ProtocolEventKind,
     on_payload: impl Fn(&AppHandle, Value),
 ) -> Result<(), String> {
@@ -252,6 +247,7 @@ fn subscribe_once(
                     stream
                         .set_read_timeout(None)
                         .map_err(|error| error.to_string())?;
+                    link.connected();
                 }
                 Ok(ServerFrame::Event(
                     EventFrame::Snapshot {

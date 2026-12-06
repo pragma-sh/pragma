@@ -210,18 +210,18 @@ fn legacy_focus_pid(snapshot: &ComputerActivitySnapshot, session: Option<&str>) 
 /// Starts the activity bridge for the local host and registers the
 /// emergency-stop shortcut.
 pub fn start(app: AppHandle, pty: PtyClient) {
-    thread::spawn(move || {
-        let overlays = AtomicBool::new(false);
-        loop {
-            if let Err(error) = subscribe_once(&app, &pty, &overlays) {
-                log::warn!("computer activity bridge disconnected: {error}");
-                thread::sleep(Duration::from_millis(500));
-            }
-        }
+    let overlays = AtomicBool::new(false);
+    crate::reconnect::spawn_supervised("computer activity bridge", move |link| {
+        subscribe_once(&app, &pty, &overlays, link)
     });
 }
 
-fn subscribe_once(app: &AppHandle, pty: &PtyClient, overlays: &AtomicBool) -> Result<(), String> {
+fn subscribe_once(
+    app: &AppHandle,
+    pty: &PtyClient,
+    overlays: &AtomicBool,
+    link: &mut crate::reconnect::Link,
+) -> Result<(), String> {
     let mut stream = pty
         .connect_with_spawn()
         .map_err(|error| error.to_string())?;
@@ -243,6 +243,7 @@ fn subscribe_once(app: &AppHandle, pty: &PtyClient, overlays: &AtomicBool) -> Re
                 stream
                     .set_read_timeout(None)
                     .map_err(|error| error.to_string())?;
+                link.connected();
             }
             Ok(ServerFrame::Event(EventFrame::Snapshot { payload, .. })) => {
                 let snapshot =

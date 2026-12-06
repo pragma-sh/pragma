@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import { constants, type Tab } from "@pragma-sh/constants";
 
 import { announceSubmittedCommand } from "@/lib/agent-plugin-prompt";
+import { errorMessage } from "@/lib/errors";
 import { actionForEvent, getKeybindingsConfig } from "@/lib/keybindings";
 import {
   isTerminalEditingContext,
@@ -33,6 +34,14 @@ import {
 } from "@/lib/tauri";
 import { isTerminalDrop, resolveTerminalDrop, type ShellQuoteStyle } from "@/lib/terminal-drop";
 import { createFileLinkProvider, getTerminalLinkHandler } from "@/lib/terminal-links";
+import {
+  isTransientTerminalStartError,
+  TERMINAL_MANUAL_RETRY_PROMPT,
+  TERMINAL_STABLE_CONNECTION_MS,
+  TERMINAL_START_MAX_RETRIES,
+  terminalRetryStatusLine,
+  terminalStartRetryDelayMs,
+} from "@/lib/terminal-start-recovery";
 import { hasPluginCommandForEvent } from "@/plugins/command-keybindings";
 
 const RESIZE_DEBOUNCE_MS = 75;
@@ -247,6 +256,15 @@ function preservesLocalEchoConfidence(data: string): boolean {
 
 const inputErrorTabs = new Set<string>();
 
+/**
+ * Detach/kill are best-effort teardown: when the server is down or being
+ * replaced they reject, and there is nothing left to undo. Swallowing them
+ * here keeps a server restart from surfacing as unhandled rejections.
+ */
+function ignoreTeardownFailure(error: unknown): void {
+  console.debug("terminal teardown failed", error);
+}
+
 function invokePtyInput(tabId: string, data: string): void {
   void ptyWrite(tabId, data)
     .then(() => inputErrorTabs.delete(tabId))
@@ -369,6 +387,40 @@ interface ManagedTerminal {
   visible: boolean;
   /** File-path link provider registration, disposed with the terminal. */
   fileLinkProvider: IDisposable | null;
+  /** Start/attach recovery state; see {@link TerminalStartRecovery}. */
+  startRecovery: TerminalStartRecovery;
+}
+
+/**
+ * How a tab is recovering from a PTY it could not start or attach to. Transient
+ * failures retry on a backoff timer behind a single in-place status line; once
+ * they run out (or the failure was permanent) the tab waits for Enter instead
+ * of going dead.
+ */
+interface TerminalStartRecovery {
+  /** Consecutive transient failures, which pace the automatic retries. */
+  failures: number;
+  /** Pending automatic retry or delayed reconnect. */
+  timer: number | null;
+  /** True once automatic retries stopped; Enter starts a fresh attempt. */
+  awaitingManualRetry: boolean;
+  /** True while the in-place retry status line is the terminal's last line. */
+  statusLineShown: boolean;
+  /** When the current stream connected (`Date.now()`), to spot flapping. */
+  connectedAt: number | null;
+  /** Consecutive disconnects of short-lived streams, which pace reconnects. */
+  rapidDisconnects: number;
+}
+
+function initialStartRecovery(): TerminalStartRecovery {
+  return {
+    failures: 0,
+    timer: null,
+    awaitingManualRetry: false,
+    statusLineShown: false,
+    connectedAt: null,
+    rapidDisconnects: 0,
+  };
 }
 
 /** Checks whether a delayed focus request still targets the mounted terminal. */
@@ -629,6 +681,7 @@ export class TerminalManager {
       webglRecoveryTimer: null,
       visible: true,
       fileLinkProvider: null,
+      startRecovery: initialStartRecovery(),
     };
     this.enableWebglRenderer(managed);
     // Linkify existing worktree files printed in the terminal so a click opens
@@ -639,6 +692,9 @@ export class TerminalManager {
     );
     this.terminals.set(tab.id, managed);
     terminal.onData((data) => {
+      if (this.consumeManualRetryInput(tab.id, managed, data)) {
+        return;
+      }
       // xterm emits wheel reports synchronously after the custom wheel handler,
       // one per event; repeat it for every whole line the event covered. An
       // event that has not yet crossed a whole line sends nothing.
@@ -649,14 +705,7 @@ export class TerminalManager {
         }
         return;
       }
-      const pendingLine = this.inputLineBuffers.get(tab.id) ?? "";
-      if ((data === "\r" || data === "\n") && pendingLine.trim()) {
-        announceSubmittedCommand(pendingLine);
-      }
-      if (!preservesLocalEchoConfidence(data)) {
-        this.inputLineConfidence.set(tab.id, false);
-      }
-      this.inputLineBuffers.set(tab.id, applyLocalEcho(pendingLine, data));
+      this.trackTypedInput(tab.id, data);
       this.writeWhenReady(tab.id, data);
     });
     terminal.onRender(() => {
@@ -833,6 +882,7 @@ export class TerminalManager {
     if (managed.writeTimer !== null) {
       window.clearTimeout(managed.writeTimer);
     }
+    this.cancelStartRetry(managed);
     managed.connectionGeneration += 1;
     this.resetOutput(managed);
     managed.fileLinkProvider?.dispose();
@@ -844,7 +894,7 @@ export class TerminalManager {
     if (managed.stream) {
       // oxlint-disable-next-line unicorn/prefer-add-event-listener -- Tauri Channel exposes `onmessage` rather than EventTarget listeners.
       managed.stream.channel.onmessage = () => {};
-      void ptyDetach(tabId, managed.stream.generation);
+      void ptyDetach(tabId, managed.stream.generation).catch(ignoreTeardownFailure);
       managed.stream = null;
     }
     managed.terminal.dispose();
@@ -859,7 +909,7 @@ export class TerminalManager {
     this.inputLineConfidence.delete(tabId);
     inputErrorTabs.delete(tabId);
     this.clearFuzzyHighlights(tabId);
-    void ptyKill(tabId);
+    void ptyKill(tabId).catch(ignoreTeardownFailure);
   }
 
   /** Every buffer row (scrollback + viewport) as plain text, for fuzzy-scanning. */
@@ -1497,8 +1547,154 @@ export class TerminalManager {
     return resolve ? resolve(tab) : Promise.resolve([]);
   }
 
+  /**
+   * Mirrors typed input into the tab's local line buffer, announcing a command
+   * when Enter submits a non-empty line.
+   */
+  private trackTypedInput(tabId: string, data: string): void {
+    const pendingLine = this.inputLineBuffers.get(tabId) ?? "";
+    if ((data === "\r" || data === "\n") && pendingLine.trim()) {
+      announceSubmittedCommand(pendingLine);
+    }
+    if (!preservesLocalEchoConfidence(data)) {
+      this.inputLineConfidence.set(tabId, false);
+    }
+    this.inputLineBuffers.set(tabId, applyLocalEcho(pendingLine, data));
+  }
+
+  /**
+   * Handles input for a tab waiting on a manual retry. Such a tab has no shell
+   * to type into: Enter retries, everything else is dropped rather than queued
+   * into whatever shell the retry starts. Returns whether the input was consumed.
+   */
+  private consumeManualRetryInput(tabId: string, managed: ManagedTerminal, data: string): boolean {
+    if (!managed.startRecovery.awaitingManualRetry) {
+      return false;
+    }
+    if (data === "\r" || data === "\n") {
+      this.retryConnection(tabId);
+    }
+    return true;
+  }
+
+  /**
+   * Starts a fresh connection attempt for a tab that stopped retrying on its
+   * own (or is waiting on a backoff timer), resetting the automatic retry
+   * budget. Returns whether a mounted terminal was there to retry.
+   */
+  retryConnection(tabId: string): boolean {
+    const managed = this.terminals.get(tabId);
+    if (!managed) {
+      return false;
+    }
+    const recovery = managed.startRecovery;
+    recovery.failures = 0;
+    recovery.awaitingManualRetry = false;
+    this.cancelStartRetry(managed);
+    managed.terminal.writeln("[pragma: retrying…]");
+    this.connect(managed.tab, managed.cwd, managed);
+    return true;
+  }
+
+  private cancelStartRetry(managed: ManagedTerminal): void {
+    const recovery = managed.startRecovery;
+    if (recovery.timer !== null) {
+      window.clearTimeout(recovery.timer);
+      recovery.timer = null;
+    }
+  }
+
+  /** Runs `connect` after `delayMs`, unless the tab is closed or recovery restarts it first. */
+  private scheduleConnect(tabId: string, managed: ManagedTerminal, delayMs: number): void {
+    this.cancelStartRetry(managed);
+    managed.startRecovery.timer = window.setTimeout(() => {
+      managed.startRecovery.timer = null;
+      if (this.terminals.get(tabId) !== managed || managed.recoveryPending) {
+        return;
+      }
+      this.connect(managed.tab, managed.cwd, managed);
+    }, delayMs);
+  }
+
+  /** Writes (or rewrites in place) the single retry status line. */
+  private writeRetryStatus(managed: ManagedTerminal, line: string): void {
+    const recovery = managed.startRecovery;
+    managed.terminal.write(recovery.statusLineShown ? `\r\x1b[2K${line}` : `\r\n${line}`);
+    recovery.statusLineShown = true;
+  }
+
+  /** Ends the retry status line so later output starts on a line of its own. */
+  private endRetryStatus(managed: ManagedTerminal): void {
+    if (managed.startRecovery.statusLineShown) {
+      managed.startRecovery.statusLineShown = false;
+      managed.terminal.write("\r\n");
+    }
+  }
+
+  /**
+   * A start or attach attempt failed. A transient failure (the server was
+   * unreachable, restarting, or failed internally) retries on a jittered
+   * exponential backoff behind one in-place status line; once retries run out,
+   * or for a permanent failure, the tab says why and waits for Enter. The tab
+   * is never left dead.
+   */
+  private handleConnectFailure(tabId: string, managed: ManagedTerminal, error: unknown): void {
+    const recovery = managed.startRecovery;
+    if (isTransientTerminalStartError(error) && recovery.failures < TERMINAL_START_MAX_RETRIES) {
+      recovery.failures += 1;
+      const delayMs = terminalStartRetryDelayMs(recovery.failures);
+      this.writeRetryStatus(managed, terminalRetryStatusLine(error, recovery.failures, delayMs));
+      this.scheduleConnect(tabId, managed, delayMs);
+      return;
+    }
+    this.endRetryStatus(managed);
+    recovery.failures = 0;
+    recovery.awaitingManualRetry = true;
+    managed.terminal.writeln(`\r\n[failed to start terminal: ${errorMessage(error)}]`);
+    managed.terminal.writeln(TERMINAL_MANUAL_RETRY_PROMPT);
+  }
+
+  /** The stream is live: clear any retry state and its status line. */
+  private markConnected(managed: ManagedTerminal): void {
+    const recovery = managed.startRecovery;
+    this.cancelStartRetry(managed);
+    this.endRetryStatus(managed);
+    recovery.failures = 0;
+    recovery.awaitingManualRetry = false;
+    recovery.connectedAt = Date.now();
+  }
+
+  /**
+   * The event stream ended without the process exiting (usually a server
+   * restart). The first drop reconnects at once; a stream that keeps dropping
+   * right after connecting backs off, so a server that accepts and then hangs
+   * up never drives a reconnect hot loop.
+   */
+  private handleStreamDisconnected(tabId: string, managed: ManagedTerminal): void {
+    const recovery = managed.startRecovery;
+    const connectedFor =
+      recovery.connectedAt === null ? Infinity : Date.now() - recovery.connectedAt;
+    recovery.connectedAt = null;
+    recovery.rapidDisconnects =
+      connectedFor < TERMINAL_STABLE_CONNECTION_MS ? recovery.rapidDisconnects + 1 : 0;
+    if (recovery.rapidDisconnects <= 1) {
+      this.resumeStream(tabId, managed);
+      return;
+    }
+    if (managed.recoveryPending || this.terminals.get(tabId) !== managed) {
+      return;
+    }
+    // Retire the dropped stream now so nothing it still delivers is applied,
+    // then reconnect from the same output cursor once the backoff elapses.
+    managed.connectionGeneration += 1;
+    this.detachStream(tabId, managed);
+    this.resetWheelPacing(managed);
+    this.scheduleConnect(tabId, managed, terminalStartRetryDelayMs(recovery.rapidDisconnects - 1));
+  }
+
   private connect(tab: Tab, cwd: string, managed: ManagedTerminal): void {
     const tabId = tab.id;
+    this.cancelStartRetry(managed);
     const connectionGeneration = ++managed.connectionGeneration;
     const isCurrentConnection = () => {
       const live = this.terminals.get(tabId);
@@ -1521,6 +1717,11 @@ export class TerminalManager {
           return null;
         }
         if (cursor !== null) {
+          if (isTransientTerminalStartError(attachError)) {
+            // The server is unreachable or restarting: the session may still
+            // be alive, so keep the xterm state and retry from the same cursor.
+            return Promise.reject(attachError);
+          }
           // Session disappeared (usually server restart). Rebuild xterm before
           // spawning a replacement shell rather than appending a new session to
           // stale terminal state.
@@ -1545,10 +1746,11 @@ export class TerminalManager {
         if (!live || live !== managed || live.connectionGeneration !== connectionGeneration) {
           // oxlint-disable-next-line unicorn/prefer-add-event-listener -- Tauri Channel exposes `onmessage` rather than EventTarget listeners.
           stream.channel.onmessage = () => {};
-          void ptyDetach(tabId, stream.generation);
+          void ptyDetach(tabId, stream.generation).catch(ignoreTeardownFailure);
           return undefined;
         }
         live.stream = stream;
+        this.markConnected(live);
         const pending = this.pendingInput.get(tabId);
         if (pending) {
           this.pendingInput.delete(tabId);
@@ -1576,11 +1778,7 @@ export class TerminalManager {
         if (!isCurrentConnection()) {
           return;
         }
-        managed.terminal.writeln(
-          `\r\n[failed to start terminal: ${
-            error instanceof Error ? error.message : String(error)
-          }]`,
-        );
+        this.handleConnectFailure(tabId, managed, error);
       });
   }
 
@@ -1671,7 +1869,7 @@ export class TerminalManager {
       return;
     }
     if (message.event === "disconnected") {
-      this.resumeStream(tabId, managed);
+      this.handleStreamDisconnected(tabId, managed);
       return;
     }
     managed.terminal.writeln(
@@ -1690,7 +1888,7 @@ export class TerminalManager {
     // oxlint-disable-next-line unicorn/prefer-add-event-listener -- Tauri Channel exposes `onmessage` rather than EventTarget listeners.
     stream.channel.onmessage = () => {};
     managed.stream = null;
-    void ptyDetach(tabId, stream.generation);
+    void ptyDetach(tabId, stream.generation).catch(ignoreTeardownFailure);
   }
 
   private resetOutput(managed: ManagedTerminal): void {
@@ -1761,6 +1959,7 @@ export class TerminalManager {
   private recreateForStreamRecovery(tabId: string, managed: ManagedTerminal): void {
     const host = managed.container.parentElement ?? document.createElement("div");
     const { tab, cwd, visible, hostGeneration } = managed;
+    this.cancelStartRetry(managed);
     managed.fileLinkProvider?.dispose();
     this.disableWebglRenderer(managed);
     this.terminals.delete(tabId);

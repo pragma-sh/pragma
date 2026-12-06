@@ -77,24 +77,45 @@ starting the same forward again replaces its prior tunnel process.
 
 ## Plugin catalog host
 
-`plugins_host.rs` supervises the `pragma-plugins` sidecar (`@pragma-sh/plugins-host`),
-mirroring the `automations` supervisor: a lazily respawned child with a stdout reader
-thread. It caches the last `catalog` event plus the hash → asset map; a sidecar crash
-never blanks the catalog — a respawn re-runs `load` and the cache holds until a fresh
-publish arrives. Public RPC domain `ProtocolRpcMethod::Plugins` actions: `catalog` (returns the
-cached catalog), `registerRoots` (project roots, sharing the same desktop RPC that
-registers automation roots), `readAsset` (base64 + mime, validated lowercase-hex sha256),
-`usageLimits` (correlated sidecar load, optionally filtered by plugin id), and `reload`
-(re-sends `load` with freshly read gateway credentials; the gateway calls it
-right after writing its discovery file). Registered roots are persisted to
-`plugin-roots.json` beside the socket and reloaded on startup, so a server restarted while
-the desktop is closed still resolves project-contributed agents for headless launches. The
-host reads the gateway port + token from the discovery file beside the socket and passes
-them in each `load` so the sidecar's `PragmaClient` resolves async model providers against
-the local gateway. A load sent
-before the gateway exists drops gateway-dependent agents (their model providers throw),
-so the host tracks whether the last load had credentials and re-loads on the next
-`catalog` read once they appear.
+`plugins_host.rs` supervises the `pragma-plugins` sidecar (`@pragma-sh/plugins-host`):
+`plugins_host/sidecar.rs` owns the child, `load.rs` the load state machine, `snapshot.rs`
+the persisted catalog. Public RPC domain `ProtocolRpcMethod::Plugins` actions: `catalog`,
+`registerRoots` (project roots, sharing the same desktop RPC that registers automation
+roots), `readAsset` (base64 + mime, validated lowercase-hex sha256), `usageLimits`
+(correlated, optionally filtered by plugin id), and `reload` (the gateway calls it right
+after writing its discovery file; the desktop after a config change or plugin install).
+Registered roots are persisted to `plugin-roots.json` beside the socket, so a server
+restarted while the desktop is closed still resolves project-contributed agents.
+
+**The catalog is stale-while-revalidate, and a slow plugin never fails a launch.** Each
+caller computes the load input it wants — live child generation, roots, gateway
+`(url, token)` from the discovery file — and `LoadTracker` decides: settled (serve),
+in flight (share it — never send a second load for the same input), or start one. Callers
+then wait only as much as they need: `catalog` and the internal `watcher` action return the
+cached catalog at once whenever one exists; `registerRoots`/`ensure_root`/`reload` wait up
+to 30s for the load of the new input but **fall back to the cached catalog on timeout**
+instead of erroring; correlated requests (`accounts`, `usageLimits`, `agentResume`) need
+only a load _sent_ to the live child, because the sidecar holds them until plugins import.
+Only a caller with nothing cached ever gets `timed out waiting for plugin catalog`. Gotchas
+that produced the old timeout storm, all now covered by tests in `plugins_host/tests.rs`:
+
+- A load that outlives a caller's wait is **not** abandoned: its late `catalog` (matched by
+  the `loadId` echoed from `load`) settles the state. Resetting to "not loaded" on timeout
+  made every later caller send another full `load` and queue another 30s wait behind a lock.
+- Failures (send error, child exit, `loadFailed`, a load silent for `LOAD_STALL` → child
+  killed) retry with backoff (`sidecar::supervise::Backoff`), not once per caller. A child
+  that dies fails its pending requests and in-flight load immediately; a child that keeps
+  dying young is respawned with backoff.
+- A publish with `failures > 0` (some agent fell back or was skipped) is served and
+  re-loaded in the background a bounded number of times.
+- A load without gateway credentials still counts once the discovery file vanishes (a
+  gateway restart); credentials appearing or **changing** trigger a reload.
+- Every publish is persisted owner-only to `plugin-catalog.json` beside the socket
+  (watcher configs may hold secrets). A restarted server serves it immediately — dropping
+  project agents whose root is no longer registered — and passes its path in `load` so the
+  sidecar uses it as the last-good fallback for providers that fail on a cold start.
+- Locks recover from poisoning (`sidecar::supervise::lock`); repeated sidecar log lines are
+  de-duplicated through `LogGate`.
 
 `accounts.rs` serves the `accounts` RPC domain (host-owned account providers). The
 durable record and binding rules are `pragma_core::accounts`; plugin callbacks (login
@@ -112,16 +133,15 @@ Each server process also generates a boot id passed with the server state direct
 `pragma-plugins`. The sidecar persists plugin lifecycle markers there: `onInstall` once per
 plugin id and `onPragmaLoad` once per server boot, including across catalog reloads or a
 sidecar respawn. Server startup proactively loads plugins after briefly waiting for gateway
-discovery, so `onPragmaLoad` does not depend on a later catalog request. Catalog load waits
-up to 30s because dynamic model providers may invoke cold host CLIs; a shorter timeout leaves
-load state unresolved and turns later catalog reads into a reload storm.
+discovery, so `onPragmaLoad` does not depend on a later catalog request. That startup
+load is only _sent_; nothing waits on it.
 
 Watcher metadata stays server-internal because plugin config may contain secrets. Internal
 action `watcher` accepts an agent id and returns matching plugin id, bundle path, config,
 and local watcher agent. Headless launch ensures its mirrored project root is registered
 before catalog/watcher lookup, then starts `pragma-watch` from that metadata. Registration
-is idempotent and serialized with catalog reloads: parallel launches for one project trigger
-at most one reload instead of flooding sidecar and gateway with duplicate model-provider work.
+is idempotent and parallel launches for one project share one load instead of flooding
+sidecar and gateway with duplicate model-provider work.
 Catalog ids select the watcher; its plugin-local `watcherAgent` is the runtime stream id
 passed as `--agentId`, matching status reports and mobile interjections.
 
@@ -360,13 +380,23 @@ protocol to report back.
   listener can lose its receive side mid-run (#221, #225). XNU then fails `accept` on
   an empty queue with `ECONNABORTED`, and `sonewconn` copies the listener's state into
   every connection it accepts: the server writes its hello, reads EOF at once, and hangs
-  up, so new terminals fail with `Broken pipe` while attached ones keep working. A
-  healthy listener does not return `ECONNABORTED`, so `ABORT_LIMIT` of them within a
-  second makes `ServerListener` bind a fresh socket beside the old one and rename it
-  over `daemon.sock`. That keeps every live session; a server restart would end them.
-  Rename, never unlink-then-bind: a missing path reads as "no server" to clients, and
-  they start a second one. Other accept errors (`EMFILE`) are logged and backed off,
-  never fatal.
+  up, so new terminals fail with `Broken pipe` while attached ones keep working. The
+  in-process cause was never found (no unsafe or raw-fd code touches it, it is
+  `CLOEXEC`, only the server holds it, and a 15-minute churn stress run never broke
+  it), so the server recovers instead of preventing it. A `listener-watchdog` thread
+  runs `probe_listener` (connect, hello, a no-op `ControlResult`, response) every 5 s
+  and at once on the first `ECONNABORTED`; only the broken signature — lost after the
+  hello, closed before it while accepts abort, or `daemon.sock` deleted — asks the
+  accept thread to bind a fresh socket beside the old one and rename it over
+  `daemon.sock` (about 25 ms in the test). Timeouts and refusals are logged, never
+  acted on, so a busy healthy listener is never replaced; verdicts carry a generation
+  so one about an already-replaced socket is dropped. The watchdog wakes a blocked
+  `accept` through a connection, using a hard link `.w` beside the socket when the
+  path itself is gone (best effort: Windows may refuse the link). Aborts persisting
+  5 s replace regardless. That keeps every live session; a server restart would end
+  them. Rename, never unlink-then-bind: a missing path reads as "no server" to
+  clients, and they start a second one. Other accept errors (`EMFILE`) are logged at
+  most every 10 s with the open-descriptor count, backed off, never fatal.
 
 ## One Server Per Channel
 
@@ -392,7 +422,7 @@ kept running forever with PTYs, watchers, and sidecars attached — burning its 
 alive at once.
 
 Deliberate replacement still works because the app kills the old server before
-spawning a new one (`kill_stale_server` in `pragma-client`), so nothing answers the
+spawning a new one (the `supervisor` module in `pragma-client`), so nothing answers the
 probe by then. The app replaces a server whose hello shows a different protocol, or —
 for a bundled release — a different `buildId`, the hash of its own executable taken at
 start-up (`record_build_id`; it must not be deferred, see `crates/pragma-protocol`). Replacement kills the server's complete descendant tree, not only its
@@ -439,6 +469,58 @@ are load-bearing. Never route PTY input/output through JSON, and never decode UT
 the hot path. Input remains fire-and-forget, but `Registry::write_bytes` failures must be
 logged with session context instead of discarded; do not add per-keystroke responses.
 
+## Supervisors and periodic jobs (`sidecar/supervise.rs`)
+
+Every supervisor and timer loop (automations, watchers, account token sync, tunnel,
+plugins host) shares three helpers; reuse them instead of hand-rolling retries:
+
+- **`Backoff`** — exponential respawn/retry delay with a cap. A failure that will not fix
+  itself (spawn `NotFound`/`PermissionDenied`: a missing sidecar binary or bundle) calls
+  `tripped`, which opens the circuit and re-checks only at the cap. A child that exits
+  within its healthy-uptime window counts as a failure, so a crash loop backs off too.
+- **`LogGate`** — decides _whether_ a failure line is emitted: once when it starts or its
+  message changes, at most once per repeat window while it persists (with a suppressed
+  count), and once on recovery. Keep variable detail (elapsed times) out of the message.
+  It returns the line (`should_log`) or `eprintln!`s it (`failure`/`recovered`), so it
+  composes with whatever logger `main.rs` installs. A permanent failure logged every tick
+  is how the server log reached tens of megabytes of one sentence.
+- **`lock`** recovers a poisoned mutex, and **`spawn_thread`** returns thread-creation
+  errors instead of panicking (`std::thread::spawn` panics, and release builds abort).
+  Never answer "lock poisoned" forever from a subsystem whose state is still valid.
+
+Rules for every child the server starts: drain each piped stream on its own thread (or
+pipe to null/inherit), reap it (`wait` after `kill`; reap self-exited children), kill its
+tree (`pragma_platform::process::kill_tree`) on replacement, and bound every blocking
+wait. One-shot sidecars go through `sidecar::run_oneshot`, which runs on
+`pragma_core::bounded_child` (deadline + tree kill, capped output, stdin on its own
+thread — writing stdin first deadlocks against a child that fills stdout).
+
+## Logging, crashes, and termination (`diagnostics.rs`, `panic_guard.rs`)
+
+- **Log through `server_log!`, never `eprintln!`.** It prefixes a local RFC 3339
+  timestamp and the thread name, in one write. Not yet rolled out to every module;
+  sidecar output inherited into `server.log` stays untimestamped.
+- **Name every thread** (`sidecar::supervise::spawn_thread` / `thread::Builder`); a
+  refused thread is logged, never a `thread::spawn` panic. The accept loop closes the
+  connection it cannot serve and backs off.
+- Each boot logs a banner (pid, version, build id, channel, panic strategy,
+  open-file limit) after it wins the lock; a losing duplicate start logs `stopped:`.
+  The lock holder rotates `server.log` past 16 MiB to `server.log.1` by
+  **copy-then-truncate** (`pragma_protocol::logfile`) — the client's append handle is
+  the server's stdout/stderr, so a rename would strand it.
+- The panic hook logs thread, location, message, and backtrace before
+  `panic = "abort"` ends the process. `SIGTERM`/`SIGINT`/`SIGHUP` are logged with the
+  live session count, then the server exits 128+n (`pragma_platform::signals`).
+- `panic_guard` runs client connections, event forwarders, and periodic loops under
+  `catch_unwind` with restart backoff. **That only contains panics in an unwinding
+  build**: release is still `panic = "abort"` workspace-wide (Cargo cannot set it per
+  package). Making the server unwind needs a dedicated profile (e.g.
+  `release-server` inheriting `release` with `panic = "unwind"`) plus the matching
+  `target/<profile>/pragma-server` paths in `stage-daemon-sidecar.sh`,
+  `release.yml`, and `ci.yml`, and lock sites that recover poison (`supervise::lock`)
+  instead of answering "lock poisoned" forever. A poisoned per-connection writer
+  hangs that connection up (`lock_writer`): its framing may be mid-frame.
+
 ## Lifecycle
 
 The server is persistent. Do not reintroduce empty-idle self-exit behavior.
@@ -447,7 +529,8 @@ Lifecycle is owned by a host service manager or client-side bootstrap.
 ## Stability invariants
 
 The release profile builds with `panic = "abort"`, so a panic on **any** thread
-kills every session at once. These invariants exist so long-running servers
+kills every session at once (logged first; see _Logging, crashes, and termination_).
+These invariants exist so long-running servers
 neither balloon in memory nor wedge on a dead client — keep them when touching
 session/connection code:
 
@@ -517,8 +600,13 @@ invisible as events:
   watcher holds a dead `--gatewayUrl` and reconnects to nothing, forever. The
   supervisor stores each watcher's credentials and replaces any that no longer match
   the discovery file.
-- **The watcher itself exited** (bad bundle, crash). Short-lived exits are logged and
-  retried with exponential backoff (5s → 5m) so a broken plugin cannot hot-loop.
+- **The watcher itself exited** (bad bundle, crash). Short-lived exits are logged once
+  and retried with exponential backoff (5s → 5m) so a broken plugin cannot hot-loop. A
+  missing bundle or `pragma-watch` binary opens the session's circuit (re-checked every
+  5m, logged once on entry and once when it comes back).
+- **The previous server died without stopping them.** Watcher pids are recorded in
+  `watchers.pids`; a release server reaps any that still run `pragma-watch` at boot, so a
+  restored session never has two watchers typing every reply twice.
 
 Nothing else may spawn `pragma-watch`: two watchers on one session type every
 interjection twice.

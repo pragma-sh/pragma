@@ -9,6 +9,24 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use pragma_core::bounded_child::{self, Limits};
+
+pub mod supervise;
+
+/// Longest a one-shot sidecar may run before it is killed with its tree.
+///
+/// Generous on purpose: an AI commit plan or pull-request draft waits on a
+/// model. The bound exists so a wedged sidecar costs one failed request, not a
+/// connection thread and three pipes held for the life of the server.
+pub const ONESHOT_TIMEOUT: Duration = Duration::from_mins(10);
+
+/// Most stdout a one-shot sidecar may return (its result is one JSON line).
+const ONESHOT_MAX_STDOUT: usize = 32 * 1024 * 1024;
+
+/// Most stderr kept from a one-shot sidecar for its error message.
+const ONESHOT_MAX_STDERR: usize = 64 * 1024;
 
 /// A sidecar's file name on this platform.
 ///
@@ -57,7 +75,8 @@ pub fn sidecar_command(name: &str, dev_entry: &str) -> Command {
     }
 }
 
-/// Runs a one-shot sidecar command and returns the last JSON line it printed.
+/// Runs a one-shot sidecar command and returns the last JSON line it printed,
+/// killing it (and anything it started) after [`ONESHOT_TIMEOUT`].
 ///
 /// One-shot rather than supervised: these calls are user-initiated, infrequent,
 /// and independent, so a process per call costs nothing and keeps a crash from
@@ -70,12 +89,32 @@ pub fn run_oneshot(
     env: &[(&str, &str)],
     stdin_data: Option<&str>,
 ) -> Result<serde_json::Value, String> {
-    use std::io::Write;
+    run_oneshot_within(name, dev_entry, args, env, stdin_data, ONESHOT_TIMEOUT)
+}
 
+/// [`run_oneshot`] with an explicit time limit.
+pub fn run_oneshot_within(
+    name: &str,
+    dev_entry: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    stdin_data: Option<&str>,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
     let mut command = sidecar_command(name, dev_entry);
+    command.args(args).envs(env.iter().copied());
+    run_oneshot_command(name, command, stdin_data, timeout)
+}
+
+/// Runs an already-built one-shot command with the shared bounds and result
+/// rules. Split from [`run_oneshot_within`] so tests can drive any program.
+fn run_oneshot_command(
+    name: &str,
+    mut command: Command,
+    stdin_data: Option<&str>,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
     command
-        .args(args)
-        .envs(env.iter().copied())
         .stdin(if stdin_data.is_some() {
             Stdio::piped()
         } else {
@@ -83,24 +122,26 @@ pub fn run_oneshot(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command
+    let child = command
         .spawn()
         .map_err(|error| format!("spawn {name}: {error}"))?;
-    if let Some(data) = stdin_data {
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| format!("{name} stdin unavailable"))?;
-        stdin
-            .write_all(data.as_bytes())
-            .map_err(|error| format!("write to {name}: {error}"))?;
-        // Dropping the handle closes the pipe, which is what tells a sidecar
-        // reading all of stdin that the payload is complete.
-        drop(stdin);
+    // The payload is written on its own thread inside `bounded_child::run`,
+    // and dropping that handle closes the pipe — which is what tells a sidecar
+    // reading all of stdin that the payload is complete.
+    let output = bounded_child::run(
+        child,
+        stdin_data.map(|data| data.as_bytes().to_vec()),
+        &Limits {
+            timeout,
+            max_stdout: ONESHOT_MAX_STDOUT,
+            max_stderr: ONESHOT_MAX_STDERR,
+            kill_tree: true,
+        },
+    )
+    .map_err(|error| format!("{name} {error}"))?;
+    if output.stdout_overflowed {
+        return Err(format!("{name} output exceeds {ONESHOT_MAX_STDOUT} bytes"));
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|error| format!("run {name}: {error}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let last = stdout
         .lines()
@@ -119,4 +160,75 @@ pub fn run_oneshot(
         return Err(format!("{name} exited with {}", output.status));
     }
     Ok(value)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::run_oneshot_command;
+
+    fn sh(script: &str) -> std::process::Command {
+        let mut command = pragma_platform::process::command("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[test]
+    fn returns_the_last_json_line() {
+        let value = run_oneshot_command(
+            "fake",
+            sh(r#"cat >/dev/null; echo '{"a":1}'; echo noise; echo '{"b":2}'"#),
+            Some("payload"),
+            Duration::from_secs(10),
+        )
+        .expect("result");
+        assert_eq!(value["b"], 2);
+    }
+
+    #[test]
+    fn a_reported_error_and_a_bad_exit_are_failures() {
+        let error = run_oneshot_command(
+            "fake",
+            sh(r#"echo '{"error":"nope"}'"#),
+            None,
+            Duration::from_secs(10),
+        )
+        .expect_err("error event");
+        assert_eq!(error, "nope");
+        let error = run_oneshot_command(
+            "fake",
+            sh(r#"echo '{"ok":true}'; exit 4"#),
+            None,
+            Duration::from_secs(10),
+        )
+        .expect_err("bad exit");
+        assert!(error.contains("exited with"), "{error}");
+    }
+
+    #[test]
+    fn a_hung_sidecar_is_killed_at_the_timeout() {
+        let started = Instant::now();
+        let error = run_oneshot_command(
+            "fake",
+            sh("sleep 60"),
+            Some("payload"),
+            Duration::from_millis(300),
+        )
+        .expect_err("timeout");
+        assert!(error.contains("timed out"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_missing_sidecar_is_a_spawn_error() {
+        let error = run_oneshot_command(
+            "fake",
+            pragma_platform::process::command("/definitely/not/a/sidecar"),
+            None,
+            Duration::from_secs(10),
+        )
+        .expect_err("spawn");
+        assert!(error.starts_with("spawn fake"), "{error}");
+    }
 }

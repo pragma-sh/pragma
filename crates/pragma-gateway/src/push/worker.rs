@@ -5,7 +5,7 @@
 //! reports are worth waking a phone for, and sends them through Expo. That keeps
 //! push working while the desktop window is closed, as long as the host is up.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,16 +16,25 @@ use pragma_protocol::{
 };
 use serde_json::{json, Value};
 
+use crate::backoff::{Backoff, TransitionLog};
 use crate::client::GatewayClient;
 use crate::devices::DeviceRegistry;
+use crate::error::GatewayError;
 
 use super::expo::{self, PushMessage};
 use super::presence::DesktopPresence;
 use super::text::{alert_body, alert_title};
 use super::workspace::WorkspaceMirror;
 
-/// Backoff between reconnects to the host's event streams.
-const RECONNECT_DELAY: Duration = Duration::from_secs(2);
+/// First wait before reconnecting a dropped host event stream.
+const RECONNECT_INITIAL: Duration = Duration::from_secs(1);
+/// Longest wait between reconnect attempts while the host stays down.
+const RECONNECT_MAX: Duration = Duration::from_mins(1);
+/// A stream that stayed up this long resets the reconnect backoff.
+const RECONNECT_STABLE_AFTER: Duration = Duration::from_secs(30);
+/// Distinct delivery errors remembered for de-duplication before the set is
+/// cleared (so a long-lived gateway eventually repeats a still-current error).
+const LOGGED_ERRORS_CAP: usize = 256;
 /// How long a resolved agent catalog is reused before a name miss refetches it.
 const CATALOG_TTL: Duration = Duration::from_mins(1);
 
@@ -39,6 +48,8 @@ pub struct PushWorker {
     http: reqwest::blocking::Client,
     latch: Arc<Mutex<HashMap<String, AgentStatus>>>,
     catalog: Arc<Mutex<AgentNames>>,
+    /// Delivery errors already logged: each distinct one is printed once.
+    logged_errors: Arc<Mutex<HashSet<String>>>,
 }
 
 #[derive(Default)]
@@ -65,25 +76,25 @@ impl PushWorker {
             http,
             latch: Arc::new(Mutex::new(HashMap::new())),
             catalog: Arc::new(Mutex::new(AgentNames::default())),
+            logged_errors: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
     /// Starts the workspace-mirror and agent-status threads. Both reconnect for
-    /// as long as the gateway runs; a host restart is an ordinary reconnect.
+    /// as long as the gateway runs; a host restart is an ordinary reconnect,
+    /// paced by exponential backoff with jitter.
     pub fn start(&self) {
         let mirror_worker = self.clone();
-        thread::spawn(move || loop {
-            if let Err(error) = mirror_worker.mirror_workspace() {
-                eprintln!("push: workspace mirror disconnected: {error}");
-            }
-            thread::sleep(RECONNECT_DELAY);
+        thread::spawn(move || {
+            reconnect_forever("push: workspace mirror", |connected| {
+                mirror_worker.mirror_workspace(connected)
+            });
         });
         let alert_worker = self.clone();
-        thread::spawn(move || loop {
-            if let Err(error) = alert_worker.watch_agents() {
-                eprintln!("push: agent stream disconnected: {error}");
-            }
-            thread::sleep(RECONNECT_DELAY);
+        thread::spawn(move || {
+            reconnect_forever("push: agent stream", |connected| {
+                alert_worker.watch_agents(connected)
+            });
         });
     }
 
@@ -115,14 +126,14 @@ impl PushWorker {
         })
     }
 
-    fn mirror_workspace(&self) -> Result<(), String> {
+    fn mirror_workspace(&self, connected: &mut dyn FnMut()) -> Result<(), StreamEnd> {
         let mut stream = self
             .client
             .subscribe_stream(ProtocolEventKind::Workspace, None, None)
-            .map_err(|error| error.to_string())?;
+            .map_err(StreamEnd::Connect)?;
+        connected();
         loop {
-            let Frame::Json(bytes) = read_frame(&mut stream).map_err(|error| error.to_string())?
-            else {
+            let Frame::Json(bytes) = read_frame(&mut stream).map_err(StreamEnd::Read)? else {
                 continue;
             };
             let Ok(ServerFrame::Event(
@@ -144,14 +155,14 @@ impl PushWorker {
         }
     }
 
-    fn watch_agents(&self) -> Result<(), String> {
+    fn watch_agents(&self, connected: &mut dyn FnMut()) -> Result<(), StreamEnd> {
         let mut stream = self
             .client
             .subscribe_agents_stream()
-            .map_err(|error| error.to_string())?;
+            .map_err(StreamEnd::Connect)?;
+        connected();
         loop {
-            let Frame::Json(bytes) = read_frame(&mut stream).map_err(|error| error.to_string())?
-            else {
+            let Frame::Json(bytes) = read_frame(&mut stream).map_err(StreamEnd::Read)? else {
                 continue;
             };
             if let Ok(ServerFrame::Event(EventFrame::Agent {
@@ -193,7 +204,7 @@ impl PushWorker {
             return;
         }
         if let Err(error) = self.push(report) {
-            eprintln!("push: could not deliver an agent alert: {error}");
+            self.log_once(&format!("push: could not deliver an agent alert: {error}"));
         }
     }
 
@@ -228,11 +239,27 @@ impl PushWorker {
         for error in &outcome.errors {
             // A rejection every phone shares (an APNs key the project never got,
             // say) is otherwise invisible: the send "succeeded" and nothing was
-            // delivered.
-            eprintln!("push: expo rejected an agent alert: {error}");
+            // delivered. Printed once per distinct reason, not per alert.
+            self.log_once(&format!("push: expo rejected an agent alert: {error}"));
         }
         self.forget(&outcome.dead);
         Ok(())
+    }
+
+    /// Prints `line` unless the same line was already printed.
+    fn log_once(&self, line: &str) {
+        let Ok(mut logged) = self.logged_errors.lock() else {
+            eprintln!("{line}");
+            return;
+        };
+        if logged.contains(line) {
+            return;
+        }
+        if logged.len() >= LOGGED_ERRORS_CAP {
+            logged.clear();
+        }
+        logged.insert(line.to_string());
+        eprintln!("{line}");
     }
 
     fn push_tokens(&self) -> Vec<String> {
@@ -327,6 +354,61 @@ impl PushWorker {
             }
         }
         names
+    }
+}
+
+/// Why a push stream stopped.
+#[derive(Debug)]
+enum StreamEnd {
+    /// The subscription could not be opened (the host is down or refused it).
+    Connect(GatewayError),
+    /// An established stream broke.
+    Read(pragma_protocol::ProtocolError),
+}
+
+impl std::fmt::Display for StreamEnd {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connect(error) => write!(formatter, "{error}"),
+            Self::Read(error) => write!(formatter, "stream ended: {error}"),
+        }
+    }
+}
+
+/// Runs `connect` (which blocks for one stream's lifetime and calls its
+/// argument once the subscription is open) forever, backing off between
+/// attempts and logging only changes: the first failure of a streak, a
+/// different failure, and the reconnect. An outage of the server itself is
+/// already logged once by [`GatewayClient`], so it is not repeated here.
+fn reconnect_forever(
+    name: &'static str,
+    mut connect: impl FnMut(&mut dyn FnMut()) -> Result<(), StreamEnd>,
+) {
+    let mut backoff = Backoff::new(RECONNECT_INITIAL, RECONNECT_MAX, RECONNECT_STABLE_AFTER);
+    let mut log = TransitionLog::new(name);
+    loop {
+        let started = Instant::now();
+        let outcome = connect(&mut || {
+            if let Some(line) = log.recovered() {
+                eprintln!("{line}");
+            }
+        });
+        let delay = backoff.next_delay(started);
+        let line = match outcome {
+            Err(StreamEnd::Read(error)) => log.failed(&format!("disconnected: {error}")),
+            // `GatewayClient` logs the outage itself; just remember it so the
+            // reconnect is announced.
+            Err(StreamEnd::Connect(error)) if error.is_server_outage() => {
+                let _ = log.failed("waiting for pragma-server");
+                None
+            }
+            Err(StreamEnd::Connect(error)) => log.failed(&format!("could not subscribe: {error}")),
+            Ok(()) => None,
+        };
+        if let Some(line) = line {
+            eprintln!("{line}; retrying in {delay:?}");
+        }
+        thread::sleep(delay);
     }
 }
 

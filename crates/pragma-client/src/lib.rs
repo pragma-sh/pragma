@@ -18,6 +18,7 @@ mod bridge;
 pub mod router;
 #[cfg(feature = "ssh")]
 mod ssh;
+mod supervisor;
 // Compiled on every platform, not just Windows: the distribution-table parsing
 // is plain text handling, and gating it to Windows would mean its tests never
 // run in CI. On a machine without WSL the launcher is simply absent and the
@@ -32,7 +33,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use pragma_constants::{ProtocolErrorCode, ProtocolRpcMethod, ShellProfile, CONSTANTS};
 use pragma_platform::ipc::{self, LocalStream};
@@ -51,6 +52,8 @@ use uuid::Uuid;
 pub use ssh::{
     ssh_exec, start_ssh_bridge, RemoteAuth, SshBridgeConfig, SshConnectConfig, SshExecResult,
 };
+pub use supervisor::ServerUnavailable;
+use supervisor::{HangUps, OsServerHost, ServerHost, Timing};
 
 // `WslDistro` is deliberately not re-exported: it is `pragma_constants`' type
 // now, shared with the `wsl` RPC's payload, so callers name it there.
@@ -67,11 +70,6 @@ const INPUT_QUEUE_MAX_BYTES: usize = 4 * 1024 * 1024;
 const INPUT_FRAME_DATA_MAX: usize = 64 * 1024;
 const INPUT_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(10);
 const INPUT_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(1);
-/// Pause before resending a request the server hung up on, long enough for a
-/// server with a broken listener to replace it (`pragma-server`'s `listener`).
-const HANG_UP_RETRY_DELAY: Duration = Duration::from_millis(100);
-/// How long a killed server gets to exit and release its lock.
-const SERVER_EXIT_WAIT: Duration = Duration::from_millis(200);
 
 /// Result type for Pragma client operations.
 pub type ClientResult<T> = Result<T, ClientError>;
@@ -188,6 +186,10 @@ pub struct PragmaClient {
     /// thread.
     request_pool: Arc<Mutex<Vec<LocalStream>>>,
     input_tx: Arc<Mutex<Option<InputSender>>>,
+    /// Inspects, starts, and kills the managed server (see `supervisor`).
+    host: Arc<dyn ServerHost>,
+    /// Waits and limits for supervising the server.
+    timing: Timing,
 }
 
 struct InputMsg {
@@ -265,6 +267,8 @@ impl PragmaClient {
             launch_lock: Arc::new(Mutex::new(())),
             request_pool: Arc::new(Mutex::new(Vec::new())),
             input_tx: Arc::new(Mutex::new(None)),
+            host: Arc::new(OsServerHost),
+            timing: Timing::default(),
         }
     }
 
@@ -419,7 +423,11 @@ impl PragmaClient {
     pub fn server_protocol_version(&self) -> ClientResult<String> {
         let mut stream = match &self.endpoint {
             ClientEndpoint::Socket(path) => ipc::connect(path)?,
-            ClientEndpoint::ManagedLocal(_) => self.connect_with_spawn()?,
+            ClientEndpoint::ManagedLocal(_) => {
+                // The hello was read, and its protocol checked, on connect.
+                self.connect_with_spawn()?;
+                return Ok(CONSTANTS.daemon.protocol_version.clone());
+            }
         };
         configure_stream(&stream)?;
         match read_json_frame::<ServerFrame>(&mut stream)? {
@@ -431,27 +439,16 @@ impl PragmaClient {
     }
 
     /// Restarts a managed local server and confirms a compatible server is up.
+    ///
+    /// This is the one replacement that is not rate-limited: the user asked
+    /// for it. It ends every session the server holds.
     pub fn restart(&self) -> ClientResult<()> {
+        if !matches!(self.endpoint, ClientEndpoint::ManagedLocal(_)) {
+            return Err(ClientError::NoBootstrap);
+        }
         self.request_pool.lock()?.clear();
         *self.input_tx.lock()? = None;
-        {
-            let _guard = self.launch_lock.lock()?;
-            self.kill_stale_server();
-            self.spawn_server()?;
-        }
-        let deadline = self.spawn_deadline();
-        loop {
-            match self.connect_compatible() {
-                Ok(Some(_)) => return Ok(()),
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
-                Ok(None) => {
-                    return Err(ClientError::Server(
-                        "server did not become reachable after restart".to_string(),
-                    ))
-                }
-                Err(err) => return Err(err),
-            }
-        }
+        self.restart_managed()
     }
 
     /// Reads the server log, returning an empty string if it has not been created.
@@ -463,37 +460,20 @@ impl PragmaClient {
         }
     }
 
-    /// How long a freshly spawned server gets to start accepting connections.
-    fn spawn_deadline(&self) -> Instant {
-        let compiles = matches!(
-            &self.endpoint,
-            ClientEndpoint::ManagedLocal(config) if config.debug
-        );
-        Instant::now() + spawn_wait(compiles)
-    }
-
     /// Connects to a compatible server, spawning a managed local server if needed.
+    ///
+    /// A managed server that is running but slow to answer is waited for with
+    /// backoff and reported as [`ServerUnavailable`], never killed for it; see
+    /// the `supervisor` module for the only cases that replace it. A socket
+    /// endpoint is someone else's server and fails with
+    /// [`ClientError::NoBootstrap`] when it does not greet.
     pub fn connect_with_spawn(&self) -> ClientResult<LocalStream> {
-        if let Some(stream) = self.connect_compatible()? {
-            return Ok(stream);
-        }
-        let _guard = self.launch_lock.lock()?;
-        if let Some(stream) = self.connect_compatible()? {
-            return Ok(stream);
-        }
-        self.spawn_server()?;
-        let deadline = self.spawn_deadline();
-        loop {
-            match self.connect_compatible() {
-                Ok(Some(stream)) => return Ok(stream),
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
-                Ok(None) => {
-                    return Err(ClientError::Server(
-                        "server did not become reachable".to_string(),
-                    ))
-                }
-                Err(err) => return Err(err),
-            }
+        match &self.endpoint {
+            ClientEndpoint::ManagedLocal(_) => self.connect_managed(),
+            ClientEndpoint::Socket(_) => match self.probe() {
+                supervisor::Probe::Current(stream) => Ok(stream),
+                _ => Err(ClientError::NoBootstrap),
+            },
         }
     }
 
@@ -523,7 +503,7 @@ impl PragmaClient {
         loop {
             let stream = self.connect_with_spawn()?;
             match Self::start_event_stream(stream, request) {
-                Err(error) if is_hang_up(&error) && self.recover_from_hang_up(&mut hang_ups)? => {}
+                Err(error) if is_hang_up(&error) && self.recover_from_hang_up(&mut hang_ups) => {}
                 result => return result,
             }
         }
@@ -557,40 +537,6 @@ impl PragmaClient {
                 | ServerFrame::ControlResult(_) => {}
             }
         }
-    }
-
-    /// Decides whether to send a request again after the server hung up on
-    /// the fresh connection it was sent on, recording the hang-up.
-    ///
-    /// A hello proves only that the server accepted the connection. A server
-    /// whose listening socket lost its receive side still greets every
-    /// connection and then hangs up without reading it (#225), so the request
-    /// was never processed and is safe to send again. The first hang-up waits
-    /// briefly, giving the server time to replace its listener. A second one
-    /// means it has not, so a managed local server is then replaced the same
-    /// way as one that sends no hello at all. Further hang-ups are returned.
-    fn recover_from_hang_up(&self, hang_ups: &mut HangUps) -> ClientResult<bool> {
-        hang_ups.count += 1;
-        match hang_ups.count {
-            1 => {
-                hang_ups.server_pid = self.running_server_pid();
-                thread::sleep(HANG_UP_RETRY_DELAY);
-            }
-            2 if matches!(self.endpoint, ClientEndpoint::ManagedLocal(_)) => {
-                let _guard = self.launch_lock.lock()?;
-                // Only the server that hung up is replaced: a concurrent caller
-                // may already have done it, and the successor is healthy.
-                if let Some(pid) = hang_ups
-                    .server_pid
-                    .filter(|pid| self.running_server_pid() == Some(*pid))
-                {
-                    self.request_pool.lock()?.clear();
-                    kill_server(pid);
-                }
-            }
-            _ => return Ok(false),
-        }
-        Ok(true)
     }
 
     fn start_input_writer(&self) -> InputSender {
@@ -734,7 +680,7 @@ impl PragmaClient {
                 self.request_pool.lock()?.clear();
             }
             let retry = if fresh && is_hang_up(&error) {
-                resend_on_hang_up && self.recover_from_hang_up(&mut hang_ups)?
+                resend_on_hang_up && self.recover_from_hang_up(&mut hang_ups)
             } else {
                 !std::mem::replace(&mut retried, true)
             };
@@ -810,27 +756,6 @@ impl PragmaClient {
         }
     }
 
-    fn connect_compatible(&self) -> ClientResult<Option<LocalStream>> {
-        let Ok(mut stream) = ipc::connect(&self.socket_path()) else {
-            return Ok(None);
-        };
-        configure_stream(&stream)?;
-        ipc::set_read_timeout(&stream, Some(Duration::from_secs(2)))?;
-        let expected_build = self.expected_build_id();
-        match read_json_frame::<ServerFrame>(&mut stream) {
-            Ok(ServerFrame::Hello(hello))
-                if hello_is_current(&hello, &CONSTANTS.daemon.protocol_version, expected_build) =>
-            {
-                configure_stream(&stream)?;
-                Ok(Some(stream))
-            }
-            _ => {
-                self.kill_stale_server();
-                Ok(None)
-            }
-        }
-    }
-
     /// The build id a managed server must advertise to be kept, if one applies.
     ///
     /// Only a bundled release has a server binary of its own to compare with. A
@@ -842,31 +767,6 @@ impl PragmaClient {
             ClientEndpoint::ManagedLocal(config) if !config.debug => bundled_server_build_id(),
             ClientEndpoint::ManagedLocal(_) | ClientEndpoint::Socket(_) => None,
         }
-    }
-
-    fn kill_stale_server(&self) {
-        if !matches!(self.endpoint, ClientEndpoint::ManagedLocal(_)) {
-            return;
-        }
-        if let Some(pid) = self.running_server_pid() {
-            kill_server(pid);
-        } else {
-            process::kill_matching("pragma-server");
-            process::kill_matching("pragma-daemon");
-            thread::sleep(SERVER_EXIT_WAIT);
-        }
-    }
-
-    /// The pid the managed server recorded in its lock file, while that
-    /// process is still running.
-    fn running_server_pid(&self) -> Option<u32> {
-        std::fs::read_to_string(self.lock_path())
-            .ok()
-            .and_then(|contents| contents.trim().parse::<u32>().ok())
-            .filter(|pid| {
-                process::is_running(*pid, "pragma-server")
-                    || process::is_running(*pid, "pragma-daemon")
-            })
     }
 
     fn spawn_server(&self) -> ClientResult<()> {
@@ -931,15 +831,6 @@ fn hello_is_current(hello: &HelloFrame, protocol: &str, expected_build: Option<&
         && expected_build.is_none_or(|expected| hello.build_id.as_deref() == Some(expected))
 }
 
-/// Hang-ups seen while sending one request; see
-/// [`PragmaClient::recover_from_hang_up`].
-#[derive(Default)]
-struct HangUps {
-    count: u32,
-    /// The managed server that hung up first, so only it is ever replaced.
-    server_pid: Option<u32>,
-}
-
 /// Whether `error` means the server closed the connection before answering.
 fn is_hang_up(error: &ClientError) -> bool {
     let (ClientError::Io(error) | ClientError::Protocol(pragma_protocol::ProtocolError::Io(error))) =
@@ -955,20 +846,6 @@ fn is_hang_up(error: &ClientError) -> bool {
             | std::io::ErrorKind::NotConnected
             | std::io::ErrorKind::UnexpectedEof
     )
-}
-
-/// Kills the server `pid` together with its sidecars, PTYs, and tunnel.
-///
-/// Killing only the root pid would reparent those children and leave them
-/// running without a supervisor, so the complete descendant tree is captured
-/// and terminated while the parent links still exist. Neither the socket nor
-/// the lock file is unlinked: the killed process releases its advisory lock,
-/// and the replacement removes an unresponsive socket only after acquiring that
-/// same lock. Deleting the lock file would let concurrent starters lock
-/// different inodes.
-fn kill_server(pid: u32) {
-    let _ = process::kill_process_tree(pid);
-    thread::sleep(SERVER_EXIT_WAIT);
 }
 
 /// Build id of the `pragma-server` shipped beside this binary, hashed once.
@@ -1849,18 +1726,6 @@ mod tests {
         client
             .resize("tab".into(), 80, 24)
             .expect("the second connection answers");
-        assert_eq!(serving.join().expect("server thread"), 2);
-    }
-
-    #[test]
-    fn a_server_that_keeps_hanging_up_surfaces_the_hang_up() {
-        // A socket endpoint has no server of its own to replace, so the second
-        // hang-up is the caller's answer.
-        let (_dir, client, serving) = serve_connections(vec![false, false]);
-        let error = client
-            .attach_stream("tab".into(), Some((80, 24)), None)
-            .expect_err("every connection hangs up");
-        assert!(super::is_hang_up(&error), "unexpected error: {error}");
         assert_eq!(serving.join().expect("server thread"), 2);
     }
 

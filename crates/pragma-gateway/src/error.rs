@@ -27,7 +27,9 @@ pub enum GatewayError {
     /// Server and gateway protocol versions differ.
     #[error("protocol version mismatch: expected {expected}, actual {actual}")]
     ProtocolMismatch { expected: String, actual: String },
-    /// Socket transport failed.
+    /// The server socket could not be reached, or the connection broke
+    /// mid-request: the server is down or being replaced. Answered `503` with
+    /// code `serverUnavailable` so a client retries rather than giving up.
     #[error("transport failure: {0}")]
     Transport(String),
     /// I/O failed.
@@ -61,8 +63,7 @@ impl GatewayError {
             Self::Unauthorized => 401,
             Self::NotFound => 404,
             Self::Conflict(_) => 409,
-            Self::ProtocolMismatch { .. } => 503,
-            Self::Transport(_) => 502,
+            Self::ProtocolMismatch { .. } | Self::Transport(_) => 503,
             Self::Rpc { code, .. } => rpc_status(*code),
             Self::Server(_) | Self::Io(_) | Self::Http(_) => 500,
         }
@@ -77,10 +78,29 @@ impl GatewayError {
             Self::NotFound => "notFound",
             Self::Conflict(_) => "conflict",
             Self::ProtocolMismatch { .. } => "protocolVersionMismatch",
-            Self::Transport(_) => "transport",
+            Self::Transport(_) => "serverUnavailable",
             Self::Rpc { code, .. } => protocol_code_name(*code),
             Self::Server(_) | Self::Io(_) | Self::Http(_) => "internal",
         }
+    }
+}
+
+impl GatewayError {
+    /// True when the failure means the server itself is unavailable (down,
+    /// restarting, or speaking another protocol) rather than that it refused
+    /// this request. These are reported once per outage by the client's
+    /// reachability log, never once per request.
+    #[must_use]
+    pub fn is_server_outage(&self) -> bool {
+        matches!(self, Self::Transport(_) | Self::ProtocolMismatch { .. })
+    }
+
+    /// Whether a failed request is worth a log line of its own: not a
+    /// server outage (logged on state change), and not an expected answer
+    /// (`404` for an ended session, `409` for "Pragma is not running").
+    #[must_use]
+    pub fn is_worth_logging(&self) -> bool {
+        !self.is_server_outage() && !matches!(self, Self::NotFound | Self::Conflict(_))
     }
 }
 
@@ -188,6 +208,29 @@ mod tests {
 
         let other = GatewayError::from(ClientError::Server("pty failed".to_string()));
         assert_eq!(other.status(), 500);
+    }
+
+    #[test]
+    fn an_unreachable_server_is_a_retryable_503() {
+        let down = GatewayError::from(ClientError::NoBootstrap);
+        assert_eq!(down.status(), 503);
+        assert_eq!(down.code(), "serverUnavailable");
+        assert!(down.is_server_outage());
+        assert!(!down.is_worth_logging());
+
+        let refused = GatewayError::from(ClientError::Io(std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused,
+        )));
+        assert_eq!(refused.status(), 503);
+        assert!(refused.is_server_outage());
+
+        let answered = GatewayError::Rpc {
+            code: ProtocolErrorCode::Internal,
+            message: "boom".to_string(),
+            details: None,
+        };
+        assert!(!answered.is_server_outage());
+        assert!(answered.is_worth_logging());
     }
 
     #[test]

@@ -347,72 +347,44 @@ pub fn kill_process_tree(pid: u32) -> bool {
     root_killed
 }
 
-/// Ends every matching process together with everything it spawned.
+/// Pids of running processes whose executable name contains `name` and whose
+/// environment holds every `(key, value)` pair in `identity`, compared exactly.
 ///
-/// This is the blunt fallback used when a recorded pid is unusable. Matching
-/// only roots first is important: killing a parent before discovering its
-/// children reparents them and loses the ancestry needed for cleanup. When the
-/// process table cannot be read, the platform command remains a best-effort
-/// last resort (`taskkill /T` still handles the full tree on Windows).
-pub fn kill_matching(pattern: &str) {
-    if let Ok(processes) = list_processes() {
-        for pid in matching_process_roots(&processes, pattern) {
-            let _ = kill_process_tree(pid);
-        }
-        return;
-    }
-    #[cfg(unix)]
-    {
-        let _ = command("pkill").args(["-KILL", "-f", pattern]).status();
-    }
-    #[cfg(windows)]
-    {
-        let image = if std::path::Path::new(pattern)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-        {
-            pattern.to_string()
-        } else {
-            format!("{pattern}.exe")
-        };
-        let _ = command("taskkill")
-            .args(["/F", "/T", "/IM", &image])
-            .output();
-    }
+/// This identifies one launch, not a program: callers pass variables only the
+/// process they started carries (a server's channel and data directory), so a
+/// same-named process of another channel never matches, and another user's
+/// environment is not readable at all. There is deliberately no way here to
+/// find or kill processes by name alone — that once took down every
+/// `pragma-server` on the machine to replace one.
+#[must_use]
+pub fn find_by_environment(name: &str, identity: &[(&str, &std::ffi::OsStr)]) -> Vec<u32> {
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        process_refresh_kind().with_environ(sysinfo::UpdateKind::Always),
+    );
+    system
+        .processes()
+        .iter()
+        .filter(|(_, process)| {
+            process_entry_name(process).contains(name)
+                && identity
+                    .iter()
+                    .all(|(key, value)| environment_has(process.environ(), key, value))
+        })
+        .map(|(pid, _)| pid.as_u32())
+        .collect()
 }
 
-/// Finds matching process roots, excluding a match descended from another
-/// match so each tree is snapshotted and killed exactly once.
-fn matching_process_roots(processes: &HashMap<u32, ProcessEntry>, pattern: &str) -> Vec<u32> {
-    let pattern = pattern.to_ascii_lowercase();
-    let matching: std::collections::HashSet<u32> = processes
+/// Whether `environ` (`KEY=VALUE` entries) sets `key` to exactly `value`.
+fn environment_has(environ: &[std::ffi::OsString], key: &str, value: &std::ffi::OsStr) -> bool {
+    let mut expected = Vec::from(key.as_bytes());
+    expected.push(b'=');
+    expected.extend_from_slice(value.as_encoded_bytes());
+    environ
         .iter()
-        .filter_map(|(&pid, entry)| {
-            entry
-                .name
-                .to_ascii_lowercase()
-                .contains(&pattern)
-                .then_some(pid)
-        })
-        .collect();
-    matching
-        .iter()
-        .copied()
-        .filter(|pid| {
-            let mut visited = std::collections::HashSet::new();
-            let mut parent = processes.get(pid).map(|entry| entry.parent_pid);
-            while let Some(parent_pid) = parent {
-                if matching.contains(&parent_pid) {
-                    return false;
-                }
-                if !visited.insert(parent_pid) {
-                    break;
-                }
-                parent = processes.get(&parent_pid).map(|entry| entry.parent_pid);
-            }
-            true
-        })
-        .collect()
+        .any(|entry| entry.as_encoded_bytes() == expected.as_slice())
 }
 
 /// Reads the executable name a pid currently belongs to.
@@ -470,11 +442,11 @@ fn parse_tasklist_image_name(output: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::ffi::{OsStr, OsString};
 
     use super::{
-        is_running, list_processes, matching_process_roots, parse_tasklist_image_name,
-        process_name, survive_terminal_signals, ProcessEntry,
+        environment_has, find_by_environment, is_running, list_processes,
+        parse_tasklist_image_name, process_name, survive_terminal_signals,
     };
 
     #[cfg(windows)]
@@ -516,41 +488,79 @@ mod tests {
     }
 
     #[test]
-    fn matching_processes_nested_under_a_match_share_one_root() {
-        let processes = HashMap::from([
-            (
-                10,
-                ProcessEntry {
-                    parent_pid: 1,
-                    name: "pragma-server".to_string(),
-                },
-            ),
-            (
-                11,
-                ProcessEntry {
-                    parent_pid: 10,
-                    name: "pragma-server-helper".to_string(),
-                },
-            ),
-            (
-                12,
-                ProcessEntry {
-                    parent_pid: 11,
-                    name: "bun".to_string(),
-                },
-            ),
-            (
-                20,
-                ProcessEntry {
-                    parent_pid: 1,
-                    name: "PRAGMA-SERVER.EXE".to_string(),
-                },
-            ),
-        ]);
+    fn an_environment_entry_matches_only_its_exact_value() {
+        let environ = [
+            OsString::from("PRAGMA_SERVER_CHANNEL=pragma"),
+            OsString::from("PATH=/usr/bin"),
+        ];
+        assert!(environment_has(
+            &environ,
+            "PRAGMA_SERVER_CHANNEL",
+            OsStr::new("pragma")
+        ));
+        assert!(!environment_has(
+            &environ,
+            "PRAGMA_SERVER_CHANNEL",
+            OsStr::new("pragma-dev")
+        ));
+        assert!(!environment_has(
+            &environ,
+            "PRAGMA_SERVER",
+            OsStr::new("CHANNEL=pragma")
+        ));
+        assert!(!environment_has(
+            &environ,
+            "PRAGMA_APP_DATA_DIR",
+            OsStr::new("/tmp")
+        ));
+    }
 
-        let mut roots = matching_process_roots(&processes, "pragma-server");
-        roots.sort_unstable();
-        assert_eq!(roots, [10, 20]);
+    /// Stands in for a server in the test below: a child of this test binary
+    /// that just stays alive until it is killed.
+    #[test]
+    #[ignore = "a helper process for a_launch_is_found_by_its_environment"]
+    fn idle_child_for_environment_lookup() {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_launch_is_found_by_its_environment() {
+        let exe = std::env::current_exe().expect("the test executable path");
+        let name = exe
+            .file_name()
+            .expect("the test executable has a file name")
+            .to_string_lossy()
+            .into_owned();
+        let identity = format!("launch-{}", std::process::id());
+        let mut child = std::process::Command::new(&exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "process::tests::idle_child_for_environment_lookup",
+            ])
+            .env("PRAGMA_TEST_LAUNCH", &identity)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn the helper");
+
+        let wanted = [("PRAGMA_TEST_LAUNCH", OsStr::new(&identity))];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut found = find_by_environment(&name, &wanted);
+        while found.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            found = find_by_environment(&name, &wanted);
+        }
+        let other =
+            find_by_environment(&name, &[("PRAGMA_TEST_LAUNCH", OsStr::new("someone-else"))]);
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert_eq!(found, [child.id()]);
+        assert!(
+            other.is_empty(),
+            "another launch's identity matched: {other:?}"
+        );
     }
 
     #[test]

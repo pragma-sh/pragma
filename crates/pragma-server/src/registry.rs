@@ -1561,6 +1561,14 @@ impl Registry {
             .is_ok_and(|sessions| sessions.contains_key(tab_id))
     }
 
+    /// How many terminal sessions are live, for the termination log line.
+    pub fn live_session_count(&self) -> usize {
+        self.sessions.lock().map_or_else(
+            |poisoned| poisoned.into_inner().len(),
+            |sessions| sessions.len(),
+        )
+    }
+
     /// The mirrored row for a tab, cloned out of the workspace snapshot. Used
     /// by launch preparation (the tab's shell) and restore (its shell and
     /// fanout identity).

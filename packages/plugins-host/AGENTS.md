@@ -10,17 +10,38 @@ last publish so a crash never blanks the catalog).
 Spawns under `pragma-server` (`crates/pragma-server/src/plugins_host.rs`), reads NDJSON
 commands on stdin, and emits NDJSON events on stdout:
 
-- **Commands** (stdin): `load` (roots + gateway credentials + stateDir + serverBootId), correlated
-  `usageLimits` (`requestId` + optional `pluginId`; each account provider's default login, for
-  `agent verify`), correlated `accounts` (`requestId` + `op`: `providers`, `launch`, `identify`,
-  `usage`), and correlated `agentResume` (`requestId` + `agentId` + `projectRoot` + `request`:
-  `{ harnessSessionId, selection, cwd }`). `accounts` and `agentResume` run **beside** the serial
-  command queue: they shell out to harness CLIs that take seconds, and one slow usage load must not
-  stall a launch's env lookup or a resume's argv. There is no separate `reload`
-  command — host re-sends full `load` with fresh gateway credentials.
-- **Events** (stdout): `ready`, `catalog` (the `AgentCatalog` + hash → asset map),
-  correlated `usageLimits`, `accountsResult`, and `agentResumeResult` (`value` argv or `error`),
-  `error`, `log`.
+- **Commands** (stdin): `load` (`loadId` + roots + gateway credentials + stateDir +
+  serverBootId + `catalogSnapshotPath`), correlated `usageLimits` (`requestId` + optional
+  `pluginId`; each account provider's default login, for `agent verify`), correlated
+  `accounts` (`requestId` + `op`: `providers`, `launch`, `identify`, `usage`), and correlated
+  `agentResume` (`requestId` + `agentId` + `projectRoot` + `request`:
+  `{ harnessSessionId, selection, cwd }`). There is no separate `reload` command — host
+  re-sends full `load` with fresh gateway credentials.
+- **Events** (stdout): `ready`, `catalog` (the `AgentCatalog` + hash → asset map + watchers,
+  echoing its `loadId`, with `failures` = agents/plugins that did not resolve), `loadFailed`
+  (`loadId` + `error`: the load died before it could publish), correlated `usageLimits`,
+  `accountsResult`, and `agentResumeResult` (`value` argv or `error`), `error`, `log`.
+
+**A load always answers, and never blocks anything else.** The command loop lives in
+`host.ts` (`PluginsHost`; `cli.ts` is only process wiring), and the server waits on loads,
+so every one of these rules exists because breaking it once stalled terminal starts:
+
+- Each plugin `import()` runs under `IMPORT_BUDGET_MS`, each async model provider under
+  `MODELS_BUDGET_MS`, each agent's options under `OPTIONS_BUDGET_MS`. A plugin that throws
+  or hangs (top-level await, a host CLI that never exits — the gateway's `exec` RPC has no
+  timeout) is logged and left out; the catalog still publishes. An overrun provider falls
+  back to a late result from an earlier load or its last-good entry, keeps running, and is
+  **joined** (not re-invoked) by later loads, so one hung CLI costs one stuck process.
+  Overrun work triggers a single follow-up publish under the same `loadId` when it settles.
+- Loads run one at a time; a queued or running load superseded by a newer `load` does not
+  publish. A burst of reloads costs one assembly, not one each.
+- `accounts`, `agentResume`, and `usageLimits` run **beside** the load queue and wait only
+  for the current load's plugin _imports_ (never providers); if the import itself failed,
+  they answer with that error instead of hanging.
+- If no load can publish (manifests unreadable), emit `loadFailed` — the server then retries
+  with backoff instead of waiting out its timeout.
+- `unhandledRejection` / `uncaughtException` are reported with their stack and the process
+  keeps serving: a dead sidecar fails every catalog consumer.
 
 **Resume resolves through the plugin, not the catalog.** An `agentResume` command names the
 qualified catalog `agentId` and the project root; the sidecar picks the winning plugin for
@@ -63,6 +84,8 @@ assembles the `AgentCatalog`. A flaky model provider (exec throwing, or returnin
 models) must not drop the agent from the catalog: `assembleCatalog` takes the previous
 successful `CatalogResult` and reuses the agent's last-good entry (icon asset included),
 logging the failure; an agent is skipped only when it has never resolved successfully.
+"Last-good" survives a server restart: on its first load the sidecar reads the server's
+persisted catalog from `catalogSnapshotPath` (assets keyed by hash, without a `hash` field).
 
 Plugin lifecycle hooks run asynchronously after catalog publication, so slow setup cannot block
 agent discovery. `onInstall` is persisted once per plugin id in `plugin-lifecycle.json` under the
@@ -75,7 +98,8 @@ the unavoidable process-crash boundary between external effects and marker write
 ```
 packages/plugins-host/
 ├── src/
-│   ├── cli.ts        # Sidecar entry: stdin loop, resolves + assembles catalog, emits events
+│   ├── cli.ts        # Sidecar entry: process wiring (stdin lines, uncaught-error reporting)
+│   ├── host.ts       # PluginsHost: load queue, budgeted imports, correlated requests, snapshot read
 │   ├── catalog.ts    # assembleCatalog, resolveModels, hashIcon, mimeForIcon, ICON_MAX_BYTES
 │   ├── manifest.ts   # resolveManifests: global + project .pragma/config.json plugins
 │   ├── accounts.ts     # Account ops: provider metadata, login env, identify, usage (env applied to sdk.exec)
@@ -84,6 +108,7 @@ packages/plugins-host/
 │   ├── lifecycle.ts # Executes onInstall/onPragmaLoad with durable dedupe markers
 │   ├── index.ts      # Re-exports for tests/consumers
 │   ├── catalog.test.ts
+│   ├── host.test.ts
 │   ├── resume.test.ts
 │   └── manifest.test.ts
 └── package.json      # bin: pragma-plugins -> src/cli.ts; build:sidecar compiles dist/pragma-plugins

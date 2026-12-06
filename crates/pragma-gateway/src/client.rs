@@ -1,5 +1,7 @@
 use pragma_platform::ipc::LocalStream;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use pragma_client::PragmaClient;
 use pragma_constants::{ProtocolEventKind, ProtocolRpcMethod, CONSTANTS};
@@ -11,10 +13,18 @@ use serde_json::{json, Value};
 use crate::error::{GatewayError, GatewayResult};
 
 /// Shared gateway client wrapper that enforces protocol compatibility.
+///
+/// Every request starts with [`GatewayClient::ensure_protocol`], so that is
+/// also where the server's reachability is observed. An outage is logged once
+/// when it starts and once when it ends — never once per request, which is
+/// how a gateway outliving its server used to fill `gateway.log`.
 #[derive(Clone)]
 pub struct GatewayClient {
     client: PragmaClient,
     expected_protocol_version: String,
+    /// Whether the last request found the server unavailable; shared by every
+    /// clone so the HTTP threads and the push threads log one outage once.
+    server_unavailable: Arc<AtomicBool>,
 }
 
 impl GatewayClient {
@@ -24,6 +34,23 @@ impl GatewayClient {
         Self {
             client: PragmaClient::new_socket(socket_path),
             expected_protocol_version: CONSTANTS.daemon.protocol_version.clone(),
+            server_unavailable: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Records whether the server answered, logging only a change of state.
+    fn observe<T>(&self, result: &GatewayResult<T>) {
+        match result {
+            Err(error) if error.is_server_outage() => {
+                if !self.server_unavailable.swap(true, Ordering::SeqCst) {
+                    eprintln!("pragma-server unavailable: {error}; answering 503 until it is back");
+                }
+            }
+            _ => {
+                if self.server_unavailable.swap(false, Ordering::SeqCst) {
+                    eprintln!("pragma-server reachable again");
+                }
+            }
         }
     }
 
@@ -35,18 +62,22 @@ impl GatewayClient {
 
     /// Verifies the upstream server speaks the expected protocol.
     pub fn ensure_protocol(&self) -> GatewayResult<()> {
-        let actual = self
+        let result = self
             .client
             .server_protocol_version()
-            .map_err(GatewayError::from)?;
-        if actual == self.expected_protocol_version {
-            Ok(())
-        } else {
-            Err(GatewayError::ProtocolMismatch {
-                expected: self.expected_protocol_version.clone(),
-                actual,
-            })
-        }
+            .map_err(GatewayError::from)
+            .and_then(|actual| {
+                if actual == self.expected_protocol_version {
+                    Ok(())
+                } else {
+                    Err(GatewayError::ProtocolMismatch {
+                        expected: self.expected_protocol_version.clone(),
+                        actual,
+                    })
+                }
+            });
+        self.observe(&result);
+        result
     }
 
     /// Sends an RPC request.

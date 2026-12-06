@@ -154,6 +154,12 @@ import {
   WEBGL_RENDERER_CACHE_SIZE,
   TerminalManager as BaseTerminalManager,
 } from "./terminal-manager";
+import {
+  TERMINAL_MANUAL_RETRY_PROMPT,
+  TERMINAL_STABLE_CONNECTION_MS,
+  TERMINAL_START_MAX_RETRIES,
+  TERMINAL_START_RETRY_MAX_MS,
+} from "./terminal-start-recovery";
 import { defaultKeybindingsConfig, setLoadedKeybindingsConfig } from "./keybindings";
 import { setTerminalLinkHandler } from "./terminal-links";
 import {
@@ -204,6 +210,18 @@ async function settleConnection(): Promise<void> {
   await Promise.resolve();
   await Promise.resolve();
   await Promise.resolve();
+}
+
+/** How many times the backend was asked to run `command`. */
+function callsOf(command: string): number {
+  return invokeMock.mock.calls.filter(([name]) => name === command).length;
+}
+
+/** The most recently constructed xterm mock. */
+function lastTerminal(): { write: Mock; writeln: Mock; onData: Mock } {
+  return (
+    Terminal as unknown as { instances: Array<{ write: Mock; writeln: Mock; onData: Mock }> }
+  ).instances.at(-1)!;
 }
 
 describe("TerminalManager font configuration", () => {
@@ -545,6 +563,186 @@ describe("TerminalManager lifecycle", () => {
       invokeMock.mock.calls.filter(([command]) => command === "restore_agent_session"),
     ).toHaveLength(0);
     expect(invokeMock.mock.calls.filter(([command]) => command === "pty_spawn")).toHaveLength(0);
+  });
+
+  describe("start recovery", () => {
+    const catalogTimeout =
+      "daemon error: rpc error Internal: plugins operation failed: timed out waiting for plugin catalog";
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("retries a transient failure with a status line, then starts the shell", async () => {
+      vi.useFakeTimers();
+      let restoreCalls = 0;
+      invokeMock.mockImplementation((command: string) => {
+        if (command === "pty_attach") {
+          return Promise.reject(new Error("daemon error: server error: session not found: tab-1"));
+        }
+        if (command === "restore_agent_session") {
+          restoreCalls += 1;
+          return restoreCalls === 1
+            ? Promise.reject(new Error(catalogTimeout))
+            : Promise.resolve(false);
+        }
+        return Promise.resolve(undefined);
+      });
+      const manager = new TerminalManager();
+      const element = document.createElement("div");
+      document.body.append(element);
+
+      manager.mount(tab, "/repo", element);
+      await vi.advanceTimersByTimeAsync(0);
+      const terminal = lastTerminal();
+      expect(terminal.write).toHaveBeenCalledWith(
+        expect.stringContaining("[pragma: terminal server unavailable"),
+      );
+      expect(callsOf("pty_spawn")).toBe(0);
+
+      await vi.advanceTimersByTimeAsync(TERMINAL_START_RETRY_MAX_MS);
+
+      expect(restoreCalls).toBe(2);
+      expect(callsOf("pty_spawn")).toBe(1);
+      expect(terminal.writeln).not.toHaveBeenCalledWith(
+        expect.stringContaining("failed to start terminal"),
+      );
+    });
+
+    it("does not retry a permanent failure and offers a manual retry", async () => {
+      vi.useFakeTimers();
+      invokeMock.mockImplementation((command: string) => {
+        if (command === "pty_attach") {
+          return Promise.reject(new Error("daemon error: server error: session not found: tab-1"));
+        }
+        if (command === "restore_agent_session") {
+          return Promise.resolve(false);
+        }
+        if (command === "pty_spawn") {
+          return Promise.reject(new Error("daemon error: server error: cwd /gone does not exist"));
+        }
+        return Promise.resolve(undefined);
+      });
+      const manager = new TerminalManager();
+      const element = document.createElement("div");
+      document.body.append(element);
+
+      manager.mount(tab, "/gone", element);
+      await vi.advanceTimersByTimeAsync(TERMINAL_START_RETRY_MAX_MS * 4);
+
+      expect(callsOf("pty_spawn")).toBe(1);
+      const terminal = lastTerminal();
+      expect(terminal.writeln).toHaveBeenCalledWith(
+        expect.stringContaining("[failed to start terminal: daemon error: server error: cwd"),
+      );
+      expect(terminal.writeln).toHaveBeenCalledWith(TERMINAL_MANUAL_RETRY_PROMPT);
+      expect(terminal.write).not.toHaveBeenCalledWith(
+        expect.stringContaining("[pragma: terminal server unavailable"),
+      );
+    });
+
+    it("leaves a retry affordance once transient retries are exhausted", async () => {
+      vi.useFakeTimers();
+      let serverUp = false;
+      invokeMock.mockImplementation((command: string) => {
+        if (command === "pty_attach") {
+          return serverUp
+            ? Promise.resolve(undefined)
+            : Promise.reject(new Error("io error: Connection refused (os error 61)"));
+        }
+        return Promise.resolve(undefined);
+      });
+      const manager = new TerminalManager();
+      const element = document.createElement("div");
+      document.body.append(element);
+
+      manager.mount(tab, "/repo", element);
+      await vi.advanceTimersByTimeAsync(
+        TERMINAL_START_RETRY_MAX_MS * (TERMINAL_START_MAX_RETRIES + 2),
+      );
+
+      // The first attempt plus every automatic retry, then nothing more.
+      expect(callsOf("pty_attach")).toBe(TERMINAL_START_MAX_RETRIES + 1);
+      expect(callsOf("pty_spawn")).toBe(0);
+      const terminal = lastTerminal();
+      expect(terminal.writeln).toHaveBeenCalledWith(
+        expect.stringContaining("[failed to start terminal: io error: Connection refused"),
+      );
+      expect(terminal.writeln).toHaveBeenCalledWith(TERMINAL_MANUAL_RETRY_PROMPT);
+
+      // Keystrokes other than Enter are dropped, not queued into the next shell.
+      const onData = terminal.onData.mock.calls[0]![0] as (data: string) => void;
+      onData("x");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(callsOf("pty_attach")).toBe(TERMINAL_START_MAX_RETRIES + 1);
+
+      serverUp = true;
+      onData("\r");
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(callsOf("pty_attach")).toBe(TERMINAL_START_MAX_RETRIES + 2);
+      expect(callsOf("pty_write")).toBe(0);
+      onData("ls\r");
+      expect(invokeMock).toHaveBeenCalledWith("pty_write", { sessionId: tab.id, data: "ls\r" });
+    });
+
+    it("keeps terminal state and the output cursor across a transient reattach failure", async () => {
+      vi.useFakeTimers();
+      let attachCalls = 0;
+      invokeMock.mockImplementation((command: string, args?: { cursor?: number | null }) => {
+        if (command === "pty_attach") {
+          attachCalls += 1;
+          if (attachCalls === 2) {
+            return Promise.reject(new Error("io error: Connection refused (os error 61)"));
+          }
+          return Promise.resolve(args);
+        }
+        return Promise.resolve(undefined);
+      });
+      const manager = new TerminalManager();
+      const element = document.createElement("div");
+      document.body.append(element);
+
+      manager.mount(tab, "/repo", element);
+      await vi.advanceTimersByTimeAsync(0);
+      const channel = channelInstances.at(-1)!;
+      channel.onmessage({ event: "replay", cursor: 10, reset: false });
+      // A long-lived stream drops (the server is being replaced).
+      await vi.advanceTimersByTimeAsync(TERMINAL_STABLE_CONNECTION_MS);
+      channel.onmessage({ event: "disconnected" });
+      await vi.advanceTimersByTimeAsync(TERMINAL_START_RETRY_MAX_MS);
+
+      const attaches = invokeMock.mock.calls.filter(([command]) => command === "pty_attach");
+      expect(attaches).toHaveLength(3);
+      expect(attaches[1]![1]).toEqual(expect.objectContaining({ cursor: 10 }));
+      expect(attaches[2]![1]).toEqual(expect.objectContaining({ cursor: 10 }));
+      expect(terminalReset).not.toHaveBeenCalled();
+      expect(callsOf("pty_spawn")).toBe(0);
+    });
+
+    it("backs off instead of reconnecting in a hot loop when streams keep dropping", async () => {
+      vi.useFakeTimers();
+      const manager = new TerminalManager();
+      const element = document.createElement("div");
+      document.body.append(element);
+
+      manager.mount(tab, "/repo", element);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(callsOf("pty_attach")).toBe(1);
+
+      // One drop reconnects at once.
+      channelInstances.at(-1)!.onmessage({ event: "disconnected" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(callsOf("pty_attach")).toBe(2);
+
+      // Dropped again right after reconnecting: the next attempt waits.
+      channelInstances.at(-1)!.onmessage({ event: "disconnected" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(callsOf("pty_attach")).toBe(2);
+
+      await vi.advanceTimersByTimeAsync(TERMINAL_START_RETRY_MAX_MS);
+      expect(callsOf("pty_attach")).toBe(3);
+    });
   });
 
   it("keeps a surviving PTY without asking the host to restore", async () => {

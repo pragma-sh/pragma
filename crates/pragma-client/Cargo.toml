@@ -15,6 +15,7 @@ router = ["dep:rusqlite"]
 ssh = ["dep:russh", "dep:tokio"]
 
 [dependencies]
+chrono = { workspace = true }
 pragma-constants = { path = "../../packages/constants" }
 pragma-platform = { path = "../pragma-platform" }
 pragma-protocol = { path = "../pragma-protocol" }

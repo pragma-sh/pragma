@@ -4,11 +4,13 @@ mod agent_resume;
 mod ai;
 mod automations;
 mod computer;
+mod diagnostics;
 mod fanout_host;
 mod fanouts;
 mod github;
 mod invocations;
 mod listener;
+mod panic_guard;
 mod plugins_host;
 mod ports;
 mod registry;
@@ -23,18 +25,20 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::net::Shutdown;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pragma_constants::{ProtocolEventKind, ProtocolRpcMethod};
 use pragma_core::rpc::protocol_error_code;
 use pragma_core::Core;
 use pragma_platform::ipc::{self, LocalStream};
 
-use listener::ServerListener;
+use diagnostics::server_log;
+use listener::{ProbeOutcome, ServerListener};
 use pragma_protocol::limits::raise_open_file_limit;
 use pragma_protocol::{
     read_frame, read_json_frame, write_json_frame, write_output_frame, ControlEnvelope,
@@ -76,6 +80,18 @@ const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// them, so an hourly sweep against `terminalDefaults.droppedFilesMaxAgeMs`
 /// bounds both the disk space and how long a dropped file's contents survive.
 const DROPPED_FILES_SWEEP_INTERVAL: Duration = Duration::from_hours(1);
+
+/// How long the listener probe waits for each step of its round trip before
+/// calling the result inconclusive (never a reason to replace the socket).
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Request id the listener probe sends, so its acknowledgement is recognisable.
+const PROBE_REQUEST_ID: &str = "pragma-server-listener-probe";
+
+/// Pause after the OS refuses a thread for a new connection, and the minimum
+/// spacing of the log line reporting it.
+const THREAD_SPAWN_BACKOFF: Duration = Duration::from_millis(100);
+const THREAD_SPAWN_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
 const DETACH_FLAG: &str = "--detach";
 
@@ -137,12 +153,37 @@ static BUILD_ID: OnceLock<Option<String>> = OnceLock::new();
 fn record_build_id() {
     let build_id = std::env::current_exe()
         .and_then(|path| pragma_protocol::executable_build_id(&path))
-        .map_err(|error| eprintln!("could not hash the server executable: {error}"))
+        .map_err(|error| server_log!("could not hash the server executable: {error}"))
         .ok();
     let _ = BUILD_ID.set(build_id);
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> ExitCode {
+    // --- whiteboard render helper (owned by pragma-core's whiteboard_render) ---
+    // A one-shot child that runs V8 so a V8 abort can never take the server down.
+    // Must stay first: it also registers this binary as the render helper.
+    if let Some(code) = pragma_core::whiteboard_render::run_helper_if_requested() {
+        std::process::exit(code);
+    }
+    // --- end whiteboard render helper ---
+    diagnostics::install_panic_hook();
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            // Includes the common, harmless case of a duplicate start losing
+            // the lock; the pid tells it apart from the running server.
+            server_log!(
+                "pragma-server (pid {}) stopped: {error}",
+                std::process::id()
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Starts the server (or the stdio relay) and serves until the process ends.
+/// Returns only on a start-up failure.
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let paths = server_paths();
     if should_relay() {
         return relay_stdio(&paths.socket);
@@ -153,10 +194,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Before anything opens an fd, and before any session shell is spawned:
     // children inherit the limit in force at spawn time, so raising it here is
     // what keeps a tab full of tests from hitting the launchd default of 256.
-    match raise_open_file_limit() {
-        Ok(limit) => eprintln!("open-file soft limit: {limit}"),
-        Err(err) => eprintln!("could not raise the open-file limit: {err}"),
-    }
+    let open_file_limit = raise_open_file_limit()
+        .map_err(|err| server_log!("could not raise the open-file limit: {err}"))
+        .ok();
     // Holding the advisory lock is what makes this process *the* server for this
     // channel; everything below (unlinking and rebinding the socket) is only safe
     // once no other server can be doing the same thing concurrently.
@@ -167,10 +207,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     writeln!(lock, "{}", std::process::id())?;
     lock.flush()?;
     let _lock = lock;
+    // Only the lock holder may rotate the shared log; see `rotate_log`.
+    diagnostics::rotate_log(&paths.log);
+    diagnostics::log_startup(&diagnostics::StartupFacts {
+        channel: &paths.channel,
+        socket: &paths.socket,
+        build_id: BUILD_ID.get().and_then(Option::as_deref),
+        open_file_limit,
+    });
     take_socket_path(&paths.socket)?;
     // `ipc::bind` makes the server directory owner-only before binding, so the
     // socket is restricted to its owner on every platform.
-    let mut listener = ServerListener::new(paths.socket.clone(), ipc::bind(&paths.socket)?);
+    let socket = ipc::bind(&paths.socket)?;
 
     let registry = Arc::new(Registry::new(
         paths.socket.clone(),
@@ -178,19 +226,128 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         workspace_root(),
     ));
     let core = Arc::new(Core::new(&paths.dir)?);
+    diagnostics::exit_on_termination(&registry);
+    let mut listener = ServerListener::with_probe(
+        paths.socket.clone(),
+        socket,
+        Arc::new(probe_listener),
+        listener::PROBE_INTERVAL,
+    )?;
     registry.computer().attach_host(&registry);
     start_watcher_reconciler(&registry);
     start_viewport_lease_sweeper(&registry);
     start_account_token_sync(&registry);
     start_invocation_reconciler(&registry);
     start_dropped_files_sweeper();
+    serve(&mut listener, &registry, &core)
+}
+
+/// Hands every accepted connection to its own named, supervised thread.
+fn serve(listener: &mut ServerListener, registry: &Arc<Registry>, core: &Arc<Core>) -> ! {
+    let mut connection: u64 = 0;
+    let mut last_spawn_failure_log: Option<Instant> = None;
+    let mut spawn_failures_unlogged = 0_u32;
     loop {
         let stream = listener.accept();
-        let registry = Arc::clone(&registry);
-        let core = Arc::clone(&core);
-        thread::spawn(move || {
-            handle_client(stream, &registry, &core);
-        });
+        connection = connection.wrapping_add(1);
+        let registry = Arc::clone(registry);
+        let core = Arc::clone(core);
+        let spawned = thread::Builder::new()
+            .name(format!("client-{connection}"))
+            .spawn(move || {
+                panic_guard::run_guarded("a client connection", || {
+                    handle_client(stream, &registry, &core);
+                });
+            });
+        if let Err(error) = spawned {
+            // EAGAIN: the process is out of threads. `thread::spawn` would
+            // panic here and, with `panic = "abort"`, end every session; the
+            // refused connection is closed instead and the client retries.
+            spawn_failures_unlogged += 1;
+            if last_spawn_failure_log.is_none_or(|at| at.elapsed() >= THREAD_SPAWN_LOG_INTERVAL) {
+                server_log!(
+                    "could not start a thread for a new connection ({error}); closed it \
+                     ({spawn_failures_unlogged} refused since the last report, {})",
+                    diagnostics::descriptor_usage(),
+                );
+                last_spawn_failure_log = Some(Instant::now());
+                spawn_failures_unlogged = 0;
+            }
+            thread::sleep(THREAD_SPAWN_BACKOFF);
+        }
+    }
+}
+
+/// Checks the served socket the way a client experiences it: connect, read
+/// the hello, send a request that changes nothing — a stray `ControlResult`,
+/// which a non-controller connection acknowledges and ignores — and read the
+/// acknowledgement. See `listener` for how outcomes are acted on.
+fn probe_listener(socket: &Path) -> ProbeOutcome {
+    let mut stream = match ipc::connect(socket) {
+        Ok(stream) => stream,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ProbeOutcome::PathMissing;
+        }
+        Err(error) => return ProbeOutcome::Inconclusive(format!("could not connect: {error}")),
+    };
+    if let Err(error) = ipc::set_read_timeout(&stream, Some(PROBE_TIMEOUT))
+        .and_then(|()| ipc::set_write_timeout(&stream, Some(PROBE_TIMEOUT)))
+    {
+        return ProbeOutcome::Inconclusive(format!("could not set timeouts: {error}"));
+    }
+    match read_json_frame::<ServerFrame>(&mut stream) {
+        Ok(ServerFrame::Hello(_)) => {}
+        Ok(_) => return ProbeOutcome::Inconclusive("the first frame was not a hello".to_string()),
+        Err(error) if is_timeout(&error) => {
+            return ProbeOutcome::Inconclusive(format!("no hello within {PROBE_TIMEOUT:?}"));
+        }
+        Err(error) => return ProbeOutcome::ClosedBeforeHello(error.to_string()),
+    }
+    let mut request = empty_request(RequestKind::ControlResult);
+    request.request_id = PROBE_REQUEST_ID.to_string();
+    if let Err(error) = write_json_frame(&mut stream, &request) {
+        return ProbeOutcome::LostAfterHello(format!("the request could not be sent: {error}"));
+    }
+    match read_json_frame::<ServerFrame>(&mut stream) {
+        Ok(ServerFrame::Response(response)) if response.request_id == PROBE_REQUEST_ID => {
+            ProbeOutcome::Healthy
+        }
+        Ok(_) => ProbeOutcome::Inconclusive("an unexpected reply".to_string()),
+        Err(error) if is_timeout(&error) => {
+            ProbeOutcome::Inconclusive(format!("no reply within {PROBE_TIMEOUT:?}"))
+        }
+        Err(error) => ProbeOutcome::LostAfterHello(error.to_string()),
+    }
+}
+
+/// Whether a protocol read failed only because its deadline passed.
+fn is_timeout(error: &ProtocolError) -> bool {
+    matches!(
+        error,
+        ProtocolError::Io(io) if matches!(
+            io.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        )
+    )
+}
+
+/// A request of `kind` with every optional field empty.
+fn empty_request(kind: RequestKind) -> RequestFrame {
+    RequestFrame {
+        request_id: String::new(),
+        kind,
+        session_id: None,
+        worktree_id: None,
+        cwd: None,
+        cols: None,
+        rows: None,
+        data: None,
+        shell: None,
+        rpc: None,
+        subscription: None,
+        control: None,
+        control_result: None,
+        env: None,
     }
 }
 
@@ -203,10 +360,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// notification to arrive.
 fn start_watcher_reconciler(registry: &Arc<Registry>) {
     let registry = Arc::clone(registry);
-    thread::spawn(move || loop {
-        registry.reconcile_watchers();
-        thread::sleep(watchers::RECONCILE_INTERVAL);
-    });
+    panic_guard::start_periodic(
+        "watcher-reconciler",
+        Duration::ZERO,
+        watchers::RECONCILE_INTERVAL,
+        move || registry.reconcile_watchers(),
+    );
 }
 
 /// Restores a terminal's grid when the client that borrowed it goes away.
@@ -225,10 +384,14 @@ fn start_viewport_lease_sweeper(registry: &Arc<Registry>) {
         )
         .unwrap_or(5_000),
     );
-    thread::spawn(move || loop {
-        registry.sweep_viewport_leases();
-        thread::sleep(interval);
-    });
+    panic_guard::start_periodic(
+        "viewport-lease-sweeper",
+        Duration::ZERO,
+        interval,
+        move || {
+            registry.sweep_viewport_leases();
+        },
+    );
 }
 
 /// How often shared sign-ins are brought onto their newest token between
@@ -239,10 +402,12 @@ const ACCOUNT_TOKEN_SYNC_INTERVAL: Duration = Duration::from_mins(5);
 
 fn start_account_token_sync(registry: &Arc<Registry>) {
     let registry = Arc::clone(registry);
-    thread::spawn(move || loop {
-        thread::sleep(ACCOUNT_TOKEN_SYNC_INTERVAL);
-        registry.sync_account_tokens();
-    });
+    panic_guard::start_periodic(
+        "account-token-sync",
+        ACCOUNT_TOKEN_SYNC_INTERVAL,
+        ACCOUNT_TOKEN_SYNC_INTERVAL,
+        move || registry.sync_account_tokens(),
+    );
 }
 
 /// How long the startup invocation pass waits for the plugin catalog before
@@ -257,35 +422,44 @@ const INVOCATION_CATALOG_WAIT: Duration = Duration::from_secs(15);
 /// conversations a desktop mount would otherwise have to ask for one by one.
 fn start_invocation_reconciler(registry: &Arc<Registry>) {
     let registry = Arc::clone(registry);
-    thread::spawn(move || {
-        let interrupted = registry
-            .invocations
-            .interrupted_and_resumable()
-            .is_ok_and(|records| !records.is_empty());
-        if interrupted {
-            // Wait, bounded, for the plugin sidecar to publish a catalog. The
-            // restore itself is claim-serialized and idempotent, so racing the
-            // desktop's on-demand call is safe either way.
-            let deadline = std::time::Instant::now() + INVOCATION_CATALOG_WAIT;
-            while std::time::Instant::now() < deadline {
-                let ready = registry
-                    .plugins()
-                    .handle_rpc(&serde_json::json!({ "action": "catalog" }))
-                    .is_ok_and(|catalog| {
-                        catalog["agents"]
-                            .as_array()
-                            .is_some_and(|agents| !agents.is_empty())
-                    });
-                if ready {
-                    break;
+    // Idempotent and claim-serialized, so a panicking pass may simply rerun.
+    let spawned = panic_guard::spawn_once(
+        "invocation-reconciler",
+        3,
+        panic_guard::default_backoff(),
+        move || {
+            let interrupted = registry
+                .invocations
+                .interrupted_and_resumable()
+                .is_ok_and(|records| !records.is_empty());
+            if interrupted {
+                // Wait, bounded, for the plugin sidecar to publish a catalog. The
+                // restore itself is claim-serialized and idempotent, so racing the
+                // desktop's on-demand call is safe either way.
+                let deadline = std::time::Instant::now() + INVOCATION_CATALOG_WAIT;
+                while std::time::Instant::now() < deadline {
+                    let ready = registry
+                        .plugins()
+                        .handle_rpc(&serde_json::json!({ "action": "catalog" }))
+                        .is_ok_and(|catalog| {
+                            catalog["agents"]
+                                .as_array()
+                                .is_some_and(|agents| !agents.is_empty())
+                        });
+                    if ready {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(500));
                 }
-                thread::sleep(Duration::from_millis(500));
             }
-        }
-        // Also settles startup progress when the store is unavailable or
-        // there were no interrupted records.
-        registry.reconcile_invocations();
-    });
+            // Also settles startup progress when the store is unavailable or
+            // there were no interrupted records.
+            registry.reconcile_invocations();
+        },
+    );
+    if let Err(error) = spawned {
+        server_log!("could not start the invocation reconciler: {error}");
+    }
 }
 
 /// Sweeps stale dropped-file directories at startup (covering whatever a prior
@@ -293,25 +467,56 @@ fn start_invocation_reconciler(registry: &Arc<Registry>) {
 /// a long-lived server also cleans up drops from sessions that have since
 /// ended.
 fn start_dropped_files_sweeper() {
-    thread::spawn(|| loop {
-        pragma_core::fs::cleanup_dropped_files(&std::env::temp_dir());
-        thread::sleep(DROPPED_FILES_SWEEP_INTERVAL);
-    });
+    panic_guard::start_periodic(
+        "dropped-files-sweeper",
+        Duration::ZERO,
+        DROPPED_FILES_SWEEP_INTERVAL,
+        || pragma_core::fs::cleanup_dropped_files(&std::env::temp_dir()),
+    );
 }
 
-fn handle_client(mut stream: LocalStream, registry: &Arc<Registry>, core: &Arc<Core>) {
+/// The reading half of a client connection. Dropping it — on every return
+/// path of [`handle_client`], and while unwinding from a panic — marks the
+/// connection closed and shuts the socket down, so event forwarders stop and
+/// the peer sees end-of-file instead of a connection that silently stalls.
+struct ClientReader {
+    stream: LocalStream,
+    /// Shared with any `forward_events` thread spawned for this connection so
+    /// it can stop polling as soon as the client is gone, instead of only
+    /// noticing on its next write attempt (see `EVENT_STREAM_POLL_INTERVAL`).
+    closed: Arc<AtomicBool>,
+}
+
+impl Drop for ClientReader {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Relaxed);
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+fn handle_client(stream: LocalStream, registry: &Arc<Registry>, core: &Arc<Core>) {
+    let mut reader = ClientReader {
+        stream,
+        closed: Arc::new(AtomicBool::new(false)),
+    };
     // Bound every write to this client so a peer that stops reading cannot
     // pin a writer thread (and the mutex it holds) forever — see
     // `CLIENT_WRITE_TIMEOUT`. Reads stay blocking: an idle connection is fine.
-    let _ = stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
-    let writer = match stream.try_clone() {
+    let _ = reader.stream.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
+    let writer = match reader.stream.try_clone() {
         Ok(stream) => Arc::new(Mutex::new(stream)),
-        Err(_) => return,
+        Err(error) => {
+            server_log!(
+                "could not serve a new connection: {error} ({})",
+                diagnostics::descriptor_usage()
+            );
+            return;
+        }
     };
     // Greet the connection so the app can verify it is talking to a server that
     // speaks its protocol version (and replace it otherwise). Must be the first
     // frame written; the app consumes exactly one hello before any request.
-    if let Ok(mut writer_guard) = writer.lock() {
+    if let Some(mut writer_guard) = lock_writer(&writer) {
         let hello = ServerFrame::Hello(HelloFrame {
             protocol_version: pragma_protocol::PROTOCOL_VERSION.to_string(),
             build_id: BUILD_ID.get().cloned().flatten(),
@@ -323,8 +528,7 @@ fn handle_client(mut stream: LocalStream, registry: &Arc<Registry>, core: &Arc<C
     // Peek the first request to decide whether this connection is the
     // controller (RegisterController) or a normal client. The controller loop
     // is structurally different: it only sends ControlResult replies.
-    let Some(first) = next_request(&mut stream, registry) else {
-        let _ = stream.shutdown(Shutdown::Both);
+    let Some(first) = next_request(&mut reader.stream, registry) else {
         return;
     };
     if matches!(first.kind, RequestKind::RegisterController) {
@@ -337,26 +541,32 @@ fn handle_client(mut stream: LocalStream, registry: &Arc<Registry>, core: &Arc<C
             ok: registered,
             error: result.err().map(|error| error.to_string()),
         });
-        let acknowledged = writer
-            .lock()
-            .is_ok_and(|mut writer| write_frame_or_hang_up(&mut writer, &response));
+        let acknowledged = lock_writer(&writer)
+            .is_some_and(|mut writer| write_frame_or_hang_up(&mut writer, &response));
         if registered && acknowledged {
-            controller_reply_loop(&mut stream, registry);
+            controller_reply_loop(&mut reader.stream, registry);
         }
         registry.clear_controller(&writer);
-        let _ = stream.shutdown(Shutdown::Both);
         return;
     }
-    // Shared with any `forward_events` thread spawned for this connection so
-    // it can stop polling as soon as we notice the client is gone, instead of
-    // only noticing on its next write attempt (see `EVENT_STREAM_POLL_INTERVAL`).
-    let closed = Arc::new(AtomicBool::new(false));
+    let closed = Arc::clone(&reader.closed);
     handle_client_request(first, &writer, registry, core, &closed);
-    while let Some(request) = next_request(&mut stream, registry) {
+    while let Some(request) = next_request(&mut reader.stream, registry) {
         handle_client_request(request, &writer, registry, core, &closed);
     }
-    closed.store(true, Ordering::Relaxed);
-    let _ = stream.shutdown(Shutdown::Both);
+}
+
+/// Locks a connection's writer. A poisoned lock means a thread panicked while
+/// writing, possibly mid-frame, so the stream's framing can no longer be
+/// trusted: the connection is hung up instead and `None` returned.
+fn lock_writer(writer: &Mutex<LocalStream>) -> Option<MutexGuard<'_, LocalStream>> {
+    match writer.lock() {
+        Ok(guard) => Some(guard),
+        Err(poisoned) => {
+            let _ = poisoned.into_inner().shutdown(Shutdown::Both);
+            None
+        }
+    }
 }
 
 /// Reads frames off `stream` until a JSON request arrives. A binary `Input`
@@ -371,7 +581,7 @@ fn next_request(stream: &mut LocalStream, registry: &Registry) -> Option<Request
             Frame::Json(bytes) => bytes,
             Frame::Input { session_id, data } => {
                 if let Err(error) = registry.write_bytes(&session_id, &data) {
-                    eprintln!("terminal input rejected for session {session_id}: {error}");
+                    server_log!("terminal input rejected for session {session_id}: {error}");
                 }
                 continue;
             }
@@ -424,7 +634,7 @@ fn handle_client_request(
             Err(HandledRequestError::Rpc(response)) => (None, Some(*response), None, None),
             Err(HandledRequestError::Control(response)) => {
                 // Brokered request failed synchronously (e.g. no controller).
-                if let Ok(mut writer_guard) = writer.lock() {
+                if let Some(mut writer_guard) = lock_writer(writer) {
                     write_frame_or_hang_up(
                         &mut writer_guard,
                         &ServerFrame::ControlResult(response),
@@ -463,14 +673,14 @@ fn handle_client_request(
             // Wait for the controller's reply (bounded by CONTROL_TIMEOUT), then
             // forward it to the CLI as a ServerFrame::ControlResult.
             if let Ok(result) = rx.recv_timeout(CONTROL_TIMEOUT) {
-                if let Ok(mut writer_guard) = writer.lock() {
+                if let Some(mut writer_guard) = lock_writer(writer) {
                     write_frame_or_hang_up(&mut writer_guard, &ServerFrame::ControlResult(result));
                 }
             } else {
                 // Timed out or controller dropped — fail clearly and clear
                 // the pending slot so it does not leak.
                 registry.cancel_pending(&request_id);
-                if let Ok(mut writer_guard) = writer.lock() {
+                if let Some(mut writer_guard) = lock_writer(writer) {
                     write_frame_or_hang_up(
                         &mut writer_guard,
                         &ServerFrame::ControlResult(ControlResult {
@@ -484,7 +694,7 @@ fn handle_client_request(
         }
         return;
     }
-    if let Ok(mut writer_guard) = writer.lock() {
+    if let Some(mut writer_guard) = lock_writer(writer) {
         if let Some(response) = response {
             if !write_frame_or_hang_up(&mut writer_guard, &ServerFrame::Response(response)) {
                 return;
@@ -616,7 +826,13 @@ fn handle_agent_publish(
         RequestKind::AgentAnswer => registry.report_agent_answer(parse_data(&data)?),
         RequestKind::AgentInput => registry.report_agent_input(parse_data(&data)?),
         RequestKind::AgentInterrupt => registry.report_agent_interrupt(parse_data(&data)?),
-        _ => unreachable!("handle_agent_publish is only called for agent publish kinds"),
+        // The caller only routes agent publish kinds here; anything else is a
+        // routing bug, answered as a bad request rather than a panic.
+        other => {
+            return Err(HandledRequestError::Request(format!(
+                "{other:?} is not an agent publish request"
+            )))
+        }
     }
     Ok(Outcome::default())
 }
@@ -1285,7 +1501,7 @@ fn handle_control_request(
     // A failed forward also hangs the controller connection up: its reply loop
     // then unblocks and clears the controller, so the server converges on the
     // "app offline" state instead of brokering onto a corrupt stream.
-    let forwarded = writer.lock().is_ok_and(|mut writer_guard| {
+    let forwarded = lock_writer(&writer).is_some_and(|mut writer_guard| {
         write_frame_or_hang_up(&mut writer_guard, &ServerFrame::Control(envelope))
     });
     if !forwarded {
@@ -1433,7 +1649,36 @@ fn forward_events(
     registry: Arc<Registry>,
     closed: Arc<AtomicBool>,
 ) {
-    thread::spawn(move || {
+    let forwarding = Arc::clone(&writer);
+    let spawned = thread::Builder::new()
+        .name("event-forwarder".to_string())
+        .spawn(move || {
+            let hang_up_writer = Arc::clone(&writer);
+            let finished = panic_guard::run_guarded("an event forwarder", move || {
+                forward_events_until_closed(scrollback, &rx, &writer, &registry, &closed);
+            });
+            // A forwarder that died mid-stream leaves a client waiting on
+            // events that will never come; hang up so it reconnects.
+            if finished.is_none() {
+                hang_up(&hang_up_writer);
+            }
+        });
+    if let Err(error) = spawned {
+        server_log!("could not start an event forwarder ({error}); hung the connection up");
+        hang_up(&forwarding);
+    }
+}
+
+/// Writes `scrollback` and then every live event to the client until the
+/// connection closes or the event source goes away.
+fn forward_events_until_closed(
+    scrollback: Vec<EventFrame>,
+    rx: &Receiver<EventFrame>,
+    writer: &Arc<Mutex<LocalStream>>,
+    registry: &Registry,
+    closed: &AtomicBool,
+) {
+    {
         for event in scrollback {
             // A replayed `Exit` means we attached to a session whose process
             // already ended with no forwarder around to observe it (the app
@@ -1442,7 +1687,7 @@ fn forward_events(
             if let EventFrame::Exit { session_id, .. } = &event {
                 registry.remove_exited(session_id);
             }
-            if !write_or_hang_up(&writer, event) {
+            if !write_or_hang_up(writer, event) {
                 return;
             }
         }
@@ -1462,7 +1707,7 @@ fn forward_events(
                     // than buffering without bound. Close the socket so the
                     // client observes that loss and can reconnect for bounded
                     // scrollback recovery instead of waiting on a silent stream.
-                    hang_up(&writer);
+                    hang_up(writer);
                     break;
                 }
             };
@@ -1472,15 +1717,15 @@ fn forward_events(
                 // fd and scrollback don't outlive it.
                 registry.remove_exited(session_id);
             }
-            if !write_or_hang_up(&writer, event) {
+            if !write_or_hang_up(writer, event) {
                 break;
             }
         }
-    });
+    }
 }
 
 fn hang_up(writer: &Arc<Mutex<LocalStream>>) {
-    if let Ok(writer) = writer.lock() {
+    if let Some(writer) = lock_writer(writer) {
         let _ = writer.shutdown(Shutdown::Both);
     }
 }
@@ -1492,7 +1737,7 @@ fn hang_up(writer: &Arc<Mutex<LocalStream>>) {
 /// thread may keep writing responses onto it. Returns whether the write
 /// succeeded.
 fn write_or_hang_up(writer: &Arc<Mutex<LocalStream>>, event: EventFrame) -> bool {
-    let Ok(mut writer) = writer.lock() else {
+    let Some(mut writer) = lock_writer(writer) else {
         return false;
     };
     if write_event(&mut writer, event).is_err() {
@@ -1531,11 +1776,13 @@ struct ServerPaths {
     dir: PathBuf,
     socket: PathBuf,
     lock: PathBuf,
-    /// Only read on Unix, where `daemonize` redirects the standard streams into
-    /// it. On Windows the spawning client opens this same path itself and hands
-    /// it to the new process — see `spawn_server` in `pragma-client`.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    /// On Unix `daemonize` redirects the standard streams into it; on Windows
+    /// the spawning client opens this same path itself and hands it to the new
+    /// process — see `spawn_server` in `pragma-client`. Either way the lock
+    /// holder rotates it at start-up.
     log: PathBuf,
+    /// The channel the paths were resolved for, logged in the start-up banner.
+    channel: String,
 }
 
 fn server_paths() -> ServerPaths {
@@ -1556,6 +1803,7 @@ fn server_paths() -> ServerPaths {
         lock: ipc::lock_path_in(&dir),
         log: ipc::log_path_in(&dir),
         dir,
+        channel,
     }
 }
 
@@ -1595,20 +1843,22 @@ fn relay_stdio(socket: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
     // stdin -> socket on this thread, socket -> stdout on another: a relay is
     // full duplex, and a terminal is routinely writing and reading at once.
-    let downstream = thread::spawn(move || {
-        let mut stdout = std::io::stdout();
-        let mut buffer = vec![0_u8; 32 * 1024];
-        loop {
-            match from_server.read(&mut buffer) {
-                Ok(0) | Err(_) => break,
-                Ok(read) => {
-                    if stdout.write_all(&buffer[..read]).is_err() || stdout.flush().is_err() {
-                        break;
+    let downstream = thread::Builder::new()
+        .name("relay-downstream".to_string())
+        .spawn(move || {
+            let mut stdout = std::io::stdout();
+            let mut buffer = vec![0_u8; 32 * 1024];
+            loop {
+                match from_server.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        if stdout.write_all(&buffer[..read]).is_err() || stdout.flush().is_err() {
+                            break;
+                        }
                     }
                 }
             }
-        }
-    });
+        })?;
 
     let mut to_server = to_server;
     let mut stdin = std::io::stdin();
@@ -1741,7 +1991,7 @@ fn acquire_lock(lock_path: &Path) -> Result<File, Box<dyn std::error::Error>> {
 /// is why a refused connection means "stale, unlink it" rather than "in use".
 ///
 /// A deliberate replacement still works, because the app kills the old server
-/// before spawning a new one (`kill_stale_server` in `pragma-client`) — by the
+/// before spawning a new one (the `supervisor` module in `pragma-client`) — by the
 /// time we probe, nothing answers.
 ///
 /// The probe and the unlink go through `ipc::remove_stale_socket`, never
@@ -1778,7 +2028,9 @@ mod tests {
     };
     use serde_json::json;
 
-    use super::{acquire_lock, handle_client, handle_tabs_rpc, take_socket_path, Registry};
+    use super::{
+        acquire_lock, handle_client, handle_tabs_rpc, probe_listener, take_socket_path, Registry,
+    };
 
     fn request(kind: RequestKind) -> RequestFrame {
         RequestFrame {
@@ -2216,5 +2468,31 @@ mod tests {
         std::fs::write(&lock_path, "4242\n").expect("leave a lock file behind");
 
         let _lock = acquire_lock(&lock_path).expect("an unlocked leftover file is not a holder");
+    }
+
+    /// The production listener probe completes its round trip against the
+    /// real connection handler and changes nothing: a stray `ControlResult`
+    /// on an ordinary connection is acknowledged and ignored.
+    #[test]
+    fn the_listener_probe_round_trips_against_a_real_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let listener = pragma_platform::ipc::bind(&socket).unwrap();
+        let registry = Arc::new(Registry::new(
+            socket.clone(),
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+        ));
+        let core = Arc::new(Core::new(dir.path()).unwrap());
+        let serving = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_client(stream, &registry, &core);
+        });
+        assert_eq!(probe_listener(&socket), super::ProbeOutcome::Healthy);
+        serving.join().unwrap();
+        assert_eq!(
+            probe_listener(&dir.path().join("missing.sock")),
+            super::ProbeOutcome::PathMissing
+        );
     }
 }

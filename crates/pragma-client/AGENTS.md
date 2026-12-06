@@ -27,20 +27,37 @@ local/remote connection decisions, and the SSH streamlocal bridge.
   buffered. Do not turn timeout restoration after a successful RPC into a retry
   of an acknowledged mutation; do not swallow actual read/write failures.
 - Local managed-server bootstrap for development and packaged native clients.
-  `connect_compatible` keeps a running server only when `hello_is_current`: the
-  protocol matches **and**, for a bundled release, the hello `buildId` equals the hash
-  of the `pragma-server` beside this binary (hashed once per process). A desktop
-  update can ship a new server without a protocol change, and without the build check
-  the relaunched app would keep talking to the old one. Debug builds (`cargo run`) and
-  socket endpoints stay on the protocol check alone; a server too old to send a
-  `buildId` counts as stale. Anything else goes through `kill_stale_server`.
-- A hello proves the server accepted a connection, not that it will read it. A server
-  whose listener broke greets and then hangs up (#225). A request whose fresh
-  connection is hung up on was never processed, so `recover_from_hang_up` sends it
-  again once after `HANG_UP_RETRY_DELAY`. That pause gives the server time to replace
-  its listener. On a second hang-up, a managed local server is killed and respawned,
-  but only if it is the same pid that hung up first, so a concurrent caller's healthy
-  replacement survives. Server rejections and timeouts are never treated as hang-ups.
+  A running server is kept when `hello_is_current`: the protocol matches **and**, for
+  a bundled release, the hello `buildId` equals the hash of the `pragma-server` beside
+  this binary (hashed once per process). A desktop update can ship a new server without
+  a protocol change, and without the build check the relaunched app would keep talking
+  to the old one. Debug builds (`cargo run`) and socket endpoints stay on the protocol
+  check alone; a server too old to send a `buildId` counts as stale. If the bundled
+  binary on disk has since _become_ the server's build (an in-place update), the server
+  is kept: replacing it would only start the same binary again, in a loop.
+- **When a client may replace (kill) a server** — `supervisor.rs` is the only place,
+  because a kill ends every terminal and agent the user has open:
+  - **Stale:** a hello was actually decoded and names another protocol/build.
+  - **Last resort:** the pid in this channel's lock has been silent (hello timeouts,
+    refused connects) on every attempt for `UNRESPONSIVE_GRACE` (30s, ≥3 attempts;
+    monotonic clock, so machine sleep does not count).
+  - **Never** for a hang-up, before or after the hello: the accept loop is alive and
+    the server repairs a broken listener in place (`pragma-server`'s `listener.rs`).
+    `recover_from_hang_up` resends for `HANG_UP_WINDOW` (8s), then returns the hang-up.
+  - Short of those, failures retry with backoff (`UNRESPONSIVE_WAIT`, 10s per call) and
+    then fail with a typed `ServerUnavailable`, carried inside `ClientError::Io` so
+    exhaustive matches still compile; read it with `ClientError::server_unavailable`.
+  - Only the pid recorded in **this** channel's lock, re-checked as a running
+    `pragma-server`. Never by name (`kill_matching` was removed): that killed the other
+    channel's server and other users'. Windows locks are mandatory, so there the lock
+    file is unreadable and the pid is found by the launch's environment
+    (`process::find_by_environment` on `PRAGMA_SERVER_CHANNEL` + `PRAGMA_APP_DATA_DIR`).
+  - At most one automatic replacement per channel per process per `REPLACE_INTERVAL`
+    (10 min). `restart()` (the user's Restart Server) is exempt.
+  - Every replacement and spawn appends a timestamped reason to `server.log`.
+  - A missing server is spawned only when the lock holder is not alive and no spawn
+    from this process is still starting; a live lock holder that is not accepting is
+    waited for, not respawned (that is what produced "already running" errors).
 - Remote SSH bridge using `russh` and `channel_open_direct_streamlocal`, with
   agent (default), key-file, and password auth (`RemoteAuth`). `ssh_exec` runs
   one-shot remote commands (path/git/version probing) over a fresh session,

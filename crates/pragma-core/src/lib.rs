@@ -13,6 +13,7 @@ use pragma_constants::ProtocolRpcMethod;
 
 pub mod accounts;
 pub mod ai;
+pub mod bounded_child;
 pub mod cancel;
 pub mod ci_watches;
 pub mod computer;
@@ -32,7 +33,7 @@ pub mod storage;
 mod storage_tree;
 pub mod tabs;
 pub mod watcher;
-mod whiteboard_render;
+pub mod whiteboard_render;
 pub mod whiteboards;
 
 /// Result type for host-side core operations.
@@ -81,9 +82,25 @@ pub struct Core {
 
 impl Core {
     /// Opens host-owned durable stores under the server state directory.
+    ///
+    /// Whiteboard views re-execute this binary as a render helper, which only
+    /// works in a binary whose `main` calls
+    /// [`whiteboard_render::run_helper_if_requested`] first; anywhere else
+    /// they fail with an error instead.
     pub fn new(state_dir: &Path) -> CoreResult<Self> {
+        Self::with_whiteboard_renderer(
+            state_dir,
+            whiteboard_render::WhiteboardRenderer::current_exe(),
+        )
+    }
+
+    /// Opens host-owned durable stores with an explicit whiteboard render helper.
+    pub fn with_whiteboard_renderer(
+        state_dir: &Path,
+        renderer: whiteboard_render::WhiteboardRenderer,
+    ) -> CoreResult<Self> {
         Ok(Self {
-            whiteboards: whiteboards::WhiteboardStore::new(state_dir)?,
+            whiteboards: whiteboards::WhiteboardStore::with_renderer(state_dir, renderer)?,
             ci_watches: ci_watches::CiWatchStore::new(),
         })
     }

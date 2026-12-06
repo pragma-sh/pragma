@@ -34,6 +34,8 @@ pub struct AppState {
     pub local_token: String,
     /// Gateway package version.
     pub gateway_version: &'static str,
+    /// Random id of this gateway process, also written to `gateway.json`.
+    pub instance_id: String,
     /// Recently spawned session streams, kept briefly to cover race-to-attach.
     pub pending_spawn_streams: PendingSpawnStreams,
     /// Authenticated mobile device history.
@@ -74,7 +76,9 @@ fn respond(request: Request, state: &AppState) {
         return;
     }
     if let Err(error) = dispatch(request, state) {
-        eprintln!("gateway dispatch error: {error}");
+        if error.is_worth_logging() {
+            eprintln!("gateway dispatch error: {error}");
+        }
     }
 }
 
@@ -243,7 +247,7 @@ pub(crate) fn respond_json(
     match result {
         Ok(response) => Ok(request.respond(with_cors(response.boxed()))?),
         Err(error) => {
-            if !matches!(error, GatewayError::NotFound | GatewayError::Conflict(_)) {
+            if error.is_worth_logging() {
                 eprintln!("gateway route error: {error}");
             }
             Ok(request.respond(with_cors(error_response(&error).boxed()))?)

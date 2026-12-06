@@ -22,8 +22,15 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::registry::Registry;
+use crate::sidecar::supervise::{lock, spawn_thread, Backoff, LogGate};
 
 const LOGIN_SESSION_PREFIX: &str = "account-login-";
+/// First retry delay for a token-group write a plugin refused.
+const SYNC_RETRY_BASE: Duration = Duration::from_mins(10);
+/// Longest delay between retries of a refused token-group write.
+const SYNC_RETRY_MAX: Duration = Duration::from_hours(6);
+/// How often an unchanged sync failure is logged again while it persists.
+const SYNC_LOG_REPEAT_EVERY: Duration = Duration::from_hours(6);
 const LOGIN_COLS: u16 = 200;
 const LOGIN_ROWS: u16 = 40;
 
@@ -108,6 +115,12 @@ pub struct AccountsHost {
     store: Option<AccountsStore>,
     logins: Mutex<HashMap<String, PendingLogin>>,
     sessions: Mutex<HashMap<String, Vec<AccountSessionUse>>>,
+    /// Per-login backoff for token-group writes a plugin refused. A refusal
+    /// ("cannot borrow a sign-in yet") does not change between sync ticks, so
+    /// retrying it every tick only repeats the same sidecar call and log line.
+    sync_backoff: Mutex<HashMap<String, Backoff>>,
+    /// De-duplicates token-sync and identify failure lines per login.
+    sync_log: LogGate,
 }
 
 impl AccountsHost {
@@ -121,6 +134,8 @@ impl AccountsHost {
             store,
             logins: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            sync_backoff: Mutex::new(HashMap::new()),
+            sync_log: LogGate::new(SYNC_LOG_REPEAT_EVERY),
         }
     }
 
@@ -168,7 +183,7 @@ impl AccountsHost {
                 project_root,
             } => to_value(&self.complete_login(registry, &login_id, project_root.as_deref())?),
             AccountsRequest::CancelLogin { login_id } => {
-                self.cancel_login(registry, &login_id)?;
+                self.cancel_login(registry, &login_id);
                 Ok(json!({ "ok": true }))
             }
             AccountsRequest::SetBinding {
@@ -386,9 +401,7 @@ impl AccountsHost {
             }
         }
         if let Some(tab_id) = tab_id.filter(|id| !id.is_empty()) {
-            if let Ok(mut sessions) = self.sessions.lock() {
-                sessions.insert(tab_id.to_string(), uses);
-            }
+            lock(&self.sessions).insert(tab_id.to_string(), uses);
         }
         Ok(env)
     }
@@ -469,12 +482,16 @@ impl AccountsHost {
                     let Some(login) = state.logins.iter_mut().find(|login| login.id == id) else {
                         continue;
                     };
+                    let key = format!("identify:{id}");
                     match identity {
                         Ok(value) => {
                             login.identity = serde_json::from_value(value).ok();
                             login.updated_at = now;
+                            self.sync_log.clear(&key);
                         }
-                        Err(error) => eprintln!("accounts: identify {id} failed: {error}"),
+                        Err(error) => self
+                            .sync_log
+                            .failure(&key, &format!("accounts: identify {id} failed: {error}")),
                     }
                     if credential_path.is_some() {
                         login.credential_path = credential_path;
@@ -623,21 +640,18 @@ impl AccountsHost {
             launch.login_input_delay_ms,
         );
         let instructions = launch.instructions.or(provider.login_instructions.clone());
-        self.logins
-            .lock()
-            .map_err(|_| "accounts lock poisoned".to_string())?
-            .insert(
-                login_id.clone(),
-                PendingLogin {
-                    session_id,
-                    provider,
-                    agent_id: agent_id.to_string(),
-                    home,
-                    credential_path: launch.credential_path,
-                    instructions: instructions.clone(),
-                    started_at: Instant::now(),
-                },
-            );
+        lock(&self.logins).insert(
+            login_id.clone(),
+            PendingLogin {
+                session_id,
+                provider,
+                agent_id: agent_id.to_string(),
+                home,
+                credential_path: launch.credential_path,
+                instructions: instructions.clone(),
+                started_at: Instant::now(),
+            },
+        );
         Ok(json!({ "loginId": login_id, "instructions": instructions }))
     }
 
@@ -647,10 +661,7 @@ impl AccountsHost {
         login_id: &str,
     ) -> Result<AccountLoginSession, String> {
         let (session_id, instructions, expired) = {
-            let logins = self
-                .logins
-                .lock()
-                .map_err(|_| "accounts lock poisoned".to_string())?;
+            let logins = lock(&self.logins);
             let pending = logins
                 .get(login_id)
                 .ok_or_else(|| format!("no sign-in in progress: {login_id}"))?;
@@ -664,7 +675,7 @@ impl AccountsHost {
             )
         };
         if expired {
-            self.cancel_login(registry, login_id)?;
+            self.cancel_login(registry, login_id);
             return Err("sign-in timed out".to_string());
         }
         let (bytes, exited) = registry
@@ -688,10 +699,7 @@ impl AccountsHost {
         project_root: Option<&str>,
     ) -> Result<AccountLogin, String> {
         let (provider, home, agent_id, credential_path, session_id) = {
-            let logins = self
-                .logins
-                .lock()
-                .map_err(|_| "accounts lock poisoned".to_string())?;
+            let logins = lock(&self.logins);
             let pending = logins
                 .get(login_id)
                 .ok_or_else(|| format!("no sign-in in progress: {login_id}"))?;
@@ -736,18 +744,12 @@ impl AccountsHost {
             })
             .map_err(|error| error.to_string())?;
         let _ = registry.kill(&session_id);
-        if let Ok(mut logins) = self.logins.lock() {
-            logins.remove(login_id);
-        }
+        lock(&self.logins).remove(login_id);
         Ok(login)
     }
 
-    fn cancel_login(&self, registry: &Registry, login_id: &str) -> Result<(), String> {
-        let pending = self
-            .logins
-            .lock()
-            .map_err(|_| "accounts lock poisoned".to_string())?
-            .remove(login_id);
+    fn cancel_login(&self, registry: &Registry, login_id: &str) {
+        let pending = lock(&self.logins).remove(login_id);
         if let Some(pending) = pending {
             let _ = registry.kill(&pending.session_id);
             self.discard_home(pending.home.as_deref());
@@ -755,7 +757,6 @@ impl AccountsHost {
                 self.restore_swap(registry, &pending.agent_id, &pending.provider);
             }
         }
-        Ok(())
     }
 
     /// Swaps the harness's globally bound account back into its shared
@@ -981,11 +982,24 @@ impl AccountsHost {
         let tokens: Vec<(&AccountLogin, &AccountProviderInfo, Option<Value>)> = members
             .iter()
             .map(|(login, info)| {
-                let token = read_token_op(registry, info, login.home.as_deref(), project_root)
-                    .unwrap_or_else(|error| {
-                        eprintln!("accounts: reading {}'s sign-in failed: {error}", login.id);
+                let key = format!("read:{}", login.id);
+                let token = match read_token_op(registry, info, login.home.as_deref(), project_root)
+                {
+                    Ok(token) => {
+                        self.sync_log.recovered(
+                            &key,
+                            &format!("accounts: reading {}'s sign-in works again", login.id),
+                        );
+                        token
+                    }
+                    Err(error) => {
+                        self.sync_log.failure(
+                            &key,
+                            &format!("accounts: reading {}'s sign-in failed: {error}", login.id),
+                        );
                         None
-                    });
+                    }
+                };
                 (*login, *info, token)
             })
             .collect();
@@ -1008,10 +1022,50 @@ impl AccountsHost {
             {
                 continue;
             }
-            if let Err(error) =
-                write_token_op(registry, info, login.home.as_deref(), &newest, project_root)
-            {
-                eprintln!("accounts: syncing {}'s sign-in failed: {error}", login.id);
+            self.sync_write(registry, login, info, &newest, project_root);
+        }
+    }
+
+    /// Writes a group's newest token to one login, backing off a login whose
+    /// plugin refused the write so the refusal is not repeated every tick.
+    fn sync_write(
+        &self,
+        registry: &Registry,
+        login: &AccountLogin,
+        info: &AccountProviderInfo,
+        token: &Value,
+        project_root: Option<&str>,
+    ) {
+        let now = Instant::now();
+        if !lock(&self.sync_backoff)
+            .get(&login.id)
+            .is_none_or(|backoff| backoff.ready(now))
+        {
+            return;
+        }
+        let key = format!("write:{}", login.id);
+        match write_token_op(registry, info, login.home.as_deref(), token, project_root) {
+            Ok(()) => {
+                lock(&self.sync_backoff).remove(&login.id);
+                self.sync_log.recovered(
+                    &key,
+                    &format!("accounts: syncing {}'s sign-in works again", login.id),
+                );
+            }
+            Err(error) => {
+                lock(&self.sync_backoff)
+                    .entry(login.id.clone())
+                    .or_insert_with(|| Backoff::new(SYNC_RETRY_BASE, SYNC_RETRY_MAX))
+                    .failed(now);
+                self.sync_log.failure(
+                    &key,
+                    &format!(
+                        "accounts: syncing {}'s sign-in failed: {error} (retrying with backoff, \
+                         up to every {}h)",
+                        login.id,
+                        SYNC_RETRY_MAX.as_secs() / 3600
+                    ),
+                );
             }
         }
     }
@@ -1056,18 +1110,14 @@ impl AccountsHost {
     }
 
     fn pending_session(&self, login_id: &str) -> Result<String, String> {
-        self.logins
-            .lock()
-            .map_err(|_| "accounts lock poisoned".to_string())?
+        lock(&self.logins)
             .get(login_id)
             .map(|pending| pending.session_id.clone())
             .ok_or_else(|| format!("no sign-in in progress: {login_id}"))
     }
 
     fn live_sessions(&self, registry: &Registry) -> Vec<AccountSessionUse> {
-        let Ok(mut sessions) = self.sessions.lock() else {
-            return Vec::new();
-        };
+        let mut sessions = lock(&self.sessions);
         sessions.retain(|tab_id, _| registry.has_live_session(tab_id));
         sessions.values().flatten().cloned().collect()
     }
@@ -1114,7 +1164,7 @@ fn type_login_input(
         return;
     };
     let delay = Duration::from_millis(delay_ms.unwrap_or(LOGIN_INPUT_DELAY_MS));
-    thread::spawn(move || {
+    let typed = spawn_thread("account-login-input", move || {
         for line in lines {
             thread::sleep(delay);
             if session.write(&format!("{line}\r")).is_err() {
@@ -1122,6 +1172,9 @@ fn type_login_input(
             }
         }
     });
+    if let Err(error) = typed {
+        eprintln!("accounts: could not type the scripted login input: {error}");
+    }
 }
 
 fn providers_for(

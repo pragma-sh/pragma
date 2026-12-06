@@ -1,4 +1,5 @@
 mod auth;
+mod backoff;
 mod bind;
 mod client;
 mod config;
@@ -8,6 +9,7 @@ mod http;
 mod port_forward;
 mod push;
 mod routes;
+mod watchdog;
 mod web;
 
 use std::collections::HashMap;
@@ -15,7 +17,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use auth::{read_or_create_token, remove_stale_or_refuse, write_discovery, GatewayDiscovery};
+use auth::{
+    generate_instance_id, read_or_create_token, remove_stale_or_refuse, write_discovery,
+    GatewayDiscovery,
+};
 use clap::Parser;
 use config::GatewayConfig;
 use error::{GatewayError, GatewayResult};
@@ -84,6 +89,7 @@ fn run(args: Args) -> GatewayResult<()> {
 
     let server = bind::bind_server(config.port, previous_port)?;
     let port = bound_port(&server)?;
+    let instance_id = generate_instance_id();
     write_discovery(
         &config.discovery_path,
         &GatewayDiscovery {
@@ -92,8 +98,16 @@ fn run(args: Args) -> GatewayResult<()> {
             local_token: Some(local_token.clone()),
             pid: std::process::id(),
             protocol_version: client.protocol_version().to_string(),
+            instance_id: Some(instance_id.clone()),
         },
     )?;
+    // Exit, rather than serve nothing forever, once a successor owns the
+    // discovery file or the server moved to another protocol.
+    watchdog::start(
+        config.discovery_path.clone(),
+        std::process::id(),
+        client.clone(),
+    );
 
     let devices = Arc::new(Mutex::new(devices::DeviceRegistry::new(
         config
@@ -128,6 +142,7 @@ fn run(args: Args) -> GatewayResult<()> {
         token: config.token,
         local_token,
         gateway_version: env!("CARGO_PKG_VERSION"),
+        instance_id,
         pending_spawn_streams: Arc::new(Mutex::new(HashMap::default())),
         devices,
         push: push_worker,

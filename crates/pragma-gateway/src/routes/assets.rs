@@ -21,9 +21,13 @@ pub fn get(
         return Err(GatewayError::NotFound);
     }
     let value = state.client.read_asset(&hash)?;
+    // The mime comes from a plugin's manifest. A header value tiny_http
+    // refuses (non-ASCII) would panic in `header`, and release builds abort on
+    // panic — one bad plugin icon must not take the whole gateway down.
     let mime = value
         .get("mime")
         .and_then(|v| v.as_str())
+        .filter(|mime| Header::from_bytes(&b"content-type"[..], mime.as_bytes()).is_ok())
         .unwrap_or("application/octet-stream")
         .to_string();
     let base64 = value

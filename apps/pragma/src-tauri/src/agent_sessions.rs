@@ -123,7 +123,14 @@ pub async fn prepare_agent_launch(
         // publisher may not have delivered a worktree or tab created moments
         // ago, so publish this host's snapshot and wait for its acknowledgement.
         workspace_mirror::publish_snapshot_to(&barrier_app, &host_id)?;
-        register_plugin_roots(&client, &project_roots)?;
+        // The roots are stored before the host reloads its catalog, so a
+        // reload that times out (a slow model provider in the plugin sidecar)
+        // has still registered them. Let the prepare op decide: it fails with
+        // the catalog's own error if it really cannot resolve the agent, which
+        // is more precise than failing the launch on the reload here.
+        if let Err(error) = register_plugin_roots(&client, &project_roots) {
+            log::warn!("registering plugin roots before an agent launch failed: {error}");
+        }
         let value = client.rpc(
             ProtocolRpcMethod::Tabs,
             prepare_agent_launch_payload(

@@ -112,14 +112,22 @@ Tauri or client presentation code.
   anything under `constants.storage.protectedFolders` (`.git`, `.pragma`), then removes.
   Palette search and storage scans share `cancel::CancelRegistry` for cancel-by-id.
 
-- **Whiteboard renders go through the one shared engine (`whiteboard_render.rs`).** Never
-  build an `excalidraw_image::Engine` per request: each one recompiles the bundled Excalidraw
-  core and is its own V8 isolate, and parallel requests on the server's per-connection threads
-  exhausted V8's code-range reservation and aborted `pragma-server`
-  (`Failed to reserve virtual memory for CodeRange`). `render_svg` queues to a single worker
-  thread that reuses its engine and rebuilds it only after a failed render. Do not use
-  `Engine::new_cached` either — on a cache miss it re-executes the current binary, which here is
-  `pragma-server`, to bake a snapshot.
+- **Whiteboard renders run out of process (`whiteboard_render.rs`).** V8 reports resource
+  exhaustion by aborting its whole process (`Fatal process out of memory: Failed to
+reserve virtual memory for CodeRange` took `pragma-server` down hundreds of times), so a
+  long-lived host never calls it. `WhiteboardStore` holds a `WhiteboardRenderer` that
+  re-executes a binary in helper mode (`--render-whiteboard [--dark]`: scene JSON on stdin,
+  a framed PNG on stdout, exit 1 + stderr on a render failure), bounded by a timeout (kill
+  on overrun), a two-render concurrency cap, and an output cap; every failure is a
+  `CoreError::Operation`. `WhiteboardRenderer::current_exe()` (what `Core::new` uses) works
+  only in a binary whose `main` calls `whiteboard_render::run_helper_if_requested()` first —
+  `pragma-server` does; any other binary gets an error, never a re-launched copy of itself.
+  Each helper builds one `Engine::new()`; never `Engine::new_cached` (on a cache miss it
+  re-executes the current binary to bake a snapshot). Tests drive the helper through the
+  test binary itself (`whiteboard_render::tests::fake_helper`).
+- **`bounded_child::run`** is the shared way to run a one-shot child from a long-lived
+  process: deadline + kill (optionally of the tree), always reaped, output capped, every
+  pipe serviced on its own thread.
 - **A field added to an RPC response must be optional on the wire.** The client talks to
   whatever server is already running — a detached dev server from an earlier build, or
   an SSH host on an older release — and `daemon.protocolVersion` only moves on a release,

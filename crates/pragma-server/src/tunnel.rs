@@ -18,6 +18,8 @@ use thiserror::Error;
 use pragma_constants::CONSTANTS;
 use pragma_platform::power::SleepInhibitor;
 
+use crate::sidecar::supervise::{lock, spawn_thread};
+
 const PORT_PLACEHOLDER: &str = "{port}";
 const FORWARD_START_TIMEOUT: Duration = Duration::from_secs(20);
 const KEEP_AWAKE_REASON: &str = "Pragma remote access is on; sleep would interrupt pairing";
@@ -73,16 +75,27 @@ impl TunnelRegistry {
         });
         if Self::read_config().is_ok_and(|config| config.enabled) {
             let weak = Arc::downgrade(&registry);
-            thread::spawn(move || {
+            let started = spawn_thread("tunnel-autostart", move || {
                 if let Some(registry) = weak.upgrade() {
+                    // Waits for the gateway's discovery file. A tunnel command
+                    // that fails to start (`cloudflared` not installed) is not
+                    // retried: it has already set the error status the user
+                    // sees, and spawning it 100 more times changes nothing.
                     for _ in 0..100 {
-                        if registry.start().is_ok() {
-                            return;
+                        match registry.start() {
+                            Ok(()) => return,
+                            Err(error) if registry.has_error_status() => {
+                                eprintln!("tunnel: {error}");
+                                return;
+                            }
+                            Err(_) => thread::sleep(Duration::from_millis(100)),
                         }
-                        thread::sleep(Duration::from_millis(100));
                     }
                 }
             });
+            if let Err(error) = started {
+                eprintln!("tunnel: could not start remote access at launch: {error}");
+            }
         }
         registry
     }
@@ -123,11 +136,35 @@ impl TunnelRegistry {
     }
 
     fn status_json(&self) -> Result<Value, TunnelError> {
-        let status = self
-            .status
-            .lock()
-            .map_err(|error| TunnelError::Message(error.to_string()))?;
-        Ok(serde_json::to_value(&*status)?)
+        self.reap_exited();
+        Ok(serde_json::to_value(&*lock(&self.status))?)
+    }
+
+    fn has_error_status(&self) -> bool {
+        matches!(*lock(&self.status), TunnelStatus::Error(_))
+    }
+
+    /// Reaps a tunnel or forward that exited on its own. Its scanner already
+    /// reported the exit; this only collects the process so it is not left a
+    /// zombie until the next start/stop.
+    fn reap_exited(&self) {
+        let mut child = lock(&self.child);
+        if child
+            .as_mut()
+            .is_some_and(|running| !matches!(running.try_wait(), Ok(None)))
+        {
+            if let Some(mut running) = child.take() {
+                let _ = running.wait();
+            }
+        }
+        drop(child);
+        lock(&self.forwarded).retain(|_, forward| {
+            let exited = !matches!(forward.try_wait(), Ok(None));
+            if exited {
+                let _ = forward.wait();
+            }
+            !exited
+        });
     }
 
     fn start(&self) -> Result<(), TunnelError> {
@@ -143,49 +180,63 @@ impl TunnelRegistry {
             }
         };
         let generation = self.generation.load(Ordering::SeqCst);
-        if let Some(stdout) = child.stdout.take() {
-            self.spawn_scanner(stdout, pattern.clone(), generation);
+        let scanned = child
+            .stdout
+            .take()
+            .map_or(Ok(()), |stdout| {
+                self.spawn_scanner(stdout, pattern.clone(), generation)
+            })
+            .and_then(|()| {
+                child.stderr.take().map_or(Ok(()), |stderr| {
+                    self.spawn_scanner(stderr, pattern, generation)
+                })
+            });
+        if let Err(error) = scanned {
+            // Unread output would eventually stall the tunnel on a write.
+            stop_child(&mut child);
+            let message = format!("failed to start tunnel: {error}");
+            self.set_status(TunnelStatus::Error(message.clone()));
+            return Err(TunnelError::Message(message));
         }
-        if let Some(stderr) = child.stderr.take() {
-            self.spawn_scanner(stderr, pattern, generation);
-        }
-        *self
-            .child
-            .lock()
-            .map_err(|error| TunnelError::Message(error.to_string()))? = Some(child);
+        *lock(&self.child) = Some(child);
         self.sync_keep_awake();
         Ok(())
     }
 
     fn start_forward(&self, id: &str, port: u16) -> Result<String, TunnelError> {
+        self.reap_exited();
         let (mut child, pattern) = Self::spawn(port)?;
         let (sender, receiver) = mpsc::channel();
-        if let Some(stdout) = child.stdout.take() {
-            spawn_forward_scanner(stdout, pattern.clone(), sender.clone());
-        }
-        if let Some(stderr) = child.stderr.take() {
-            spawn_forward_scanner(stderr, pattern, sender.clone());
-        }
+        let scanned = child
+            .stdout
+            .take()
+            .map_or(Ok(()), |stdout| {
+                spawn_forward_scanner(stdout, pattern.clone(), sender.clone())
+            })
+            .and_then(|()| {
+                child.stderr.take().map_or(Ok(()), |stderr| {
+                    spawn_forward_scanner(stderr, pattern, sender.clone())
+                })
+            });
         drop(sender);
-
-        let mut forwards = self
-            .forwarded
-            .lock()
-            .map_err(|error| TunnelError::Message(error.to_string()))?;
-        if let Some(mut previous) = forwards.insert(id.to_string(), child) {
-            let _ = previous.kill();
-            let _ = previous.wait();
+        if let Err(error) = scanned {
+            stop_child(&mut child);
+            return Err(TunnelError::Message(format!(
+                "failed to start forwarding tunnel: {error}"
+            )));
         }
-        drop(forwards);
+
+        let previous = lock(&self.forwarded).insert(id.to_string(), child);
+        if let Some(mut previous) = previous {
+            stop_child(&mut previous);
+        }
 
         match receiver.recv_timeout(FORWARD_START_TIMEOUT) {
             Ok(url) => Ok(url),
             Err(error) => {
-                if let Ok(mut forwards) = self.forwarded.lock() {
-                    if let Some(mut child) = forwards.remove(id) {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    }
+                let removed = lock(&self.forwarded).remove(id);
+                if let Some(mut child) = removed {
+                    stop_child(&mut child);
                 }
                 Err(TunnelError::Message(format!(
                     "forwarding tunnel did not publish a URL: {error}"
@@ -232,14 +283,13 @@ impl TunnelRegistry {
     /// Takes or releases the sleep inhibitor to match the running tunnel and
     /// the current `gateway.keepAwake` setting.
     fn sync_keep_awake(&self) {
-        let alive = self.status.lock().is_ok_and(|status| {
-            matches!(*status, TunnelStatus::Starting | TunnelStatus::Active(_))
-        });
-        let running = alive && self.child.lock().is_ok_and(|child| child.is_some());
+        let alive = matches!(
+            *lock(&self.status),
+            TunnelStatus::Starting | TunnelStatus::Active(_)
+        );
+        let running = alive && lock(&self.child).is_some();
         let wanted = running && read_keep_awake(&config_path());
-        let Ok(mut held) = self.keep_awake.lock() else {
-            return;
-        };
+        let mut held = lock(&self.keep_awake);
         if !wanted {
             *held = None;
         } else if held.is_none() {
@@ -252,30 +302,29 @@ impl TunnelRegistry {
 
     fn stop(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut child) = self.child.lock() {
-            if let Some(mut running) = child.take() {
-                let _ = running.kill();
-                let _ = running.wait();
-            }
+        let running = lock(&self.child).take();
+        if let Some(mut running) = running {
+            stop_child(&mut running);
         }
-        if let Ok(mut held) = self.keep_awake.lock() {
-            *held = None;
-        }
+        *lock(&self.keep_awake) = None;
         self.set_status(TunnelStatus::Idle);
     }
 
-    fn spawn_scanner<R: Read + Send + 'static>(&self, reader: R, pattern: Regex, generation: u64) {
+    fn spawn_scanner<R: Read + Send + 'static>(
+        &self,
+        reader: R,
+        pattern: Regex,
+        generation: u64,
+    ) -> std::io::Result<()> {
         let status = Arc::clone(&self.status);
         let live_generation = Arc::clone(&self.generation);
         let keep_awake = Arc::clone(&self.keep_awake);
-        thread::spawn(move || {
+        spawn_thread("tunnel-output", move || {
             let mut last_line = String::new();
             for line in BufReader::new(reader).lines().map_while(Result::ok) {
                 if let Some(url) = extract_url(&pattern, &line) {
                     if live_generation.load(Ordering::SeqCst) == generation {
-                        if let Ok(mut current) = status.lock() {
-                            *current = TunnelStatus::Active(url);
-                        }
+                        *lock(&status) = TunnelStatus::Active(url);
                     }
                 }
                 if !line.trim().is_empty() {
@@ -283,28 +332,23 @@ impl TunnelRegistry {
                 }
             }
             if live_generation.load(Ordering::SeqCst) == generation {
-                if let Ok(mut current) = status.lock() {
-                    *current = TunnelStatus::Error(format!(
-                        "tunnel exited: {}",
-                        if last_line.is_empty() {
-                            "no output"
-                        } else {
-                            &last_line
-                        }
-                    ));
-                }
+                *lock(&status) = TunnelStatus::Error(format!(
+                    "tunnel exited: {}",
+                    if last_line.is_empty() {
+                        "no output"
+                    } else {
+                        &last_line
+                    }
+                ));
                 // A tunnel that died on its own no longer needs the host awake.
-                if let Ok(mut held) = keep_awake.lock() {
-                    *held = None;
-                }
+                *lock(&keep_awake) = None;
             }
-        });
+        })
+        .map(drop)
     }
 
     fn set_status(&self, next: TunnelStatus) {
-        if let Ok(mut status) = self.status.lock() {
-            *status = next;
-        }
+        *lock(&self.status) = next;
     }
 
     fn gateway_port(&self) -> Result<u16, TunnelError> {
@@ -338,18 +382,29 @@ impl TunnelRegistry {
     }
 }
 
+/// Kills a tunnel process with anything it started (the command may be a
+/// wrapper script), then reaps it.
+fn stop_child(child: &mut Child) {
+    if matches!(child.try_wait(), Ok(None)) {
+        let _ = pragma_platform::process::kill_tree(child.id());
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+}
+
 fn spawn_forward_scanner<R: Read + Send + 'static>(
     reader: R,
     pattern: Regex,
     sender: mpsc::Sender<String>,
-) {
-    thread::spawn(move || {
+) -> std::io::Result<()> {
+    spawn_thread("tunnel-forward-output", move || {
         for line in BufReader::new(reader).lines().map_while(Result::ok) {
             if let Some(url) = extract_url(&pattern, &line) {
                 let _ = sender.send(url);
             }
         }
-    });
+    })
+    .map(drop)
 }
 
 fn config_path() -> PathBuf {

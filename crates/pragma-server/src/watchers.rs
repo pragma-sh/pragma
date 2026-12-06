@@ -30,7 +30,8 @@ use pragma_constants::CONSTANTS;
 use serde_json::Value;
 
 use crate::plugins_host::{PluginsRegistry, WatcherSpec};
-use crate::sidecar::{sidecar_executable, workspace_root};
+use crate::sidecar::supervise::{lock, Backoff, LogGate};
+use crate::sidecar::{executable_name, sidecar_executable, workspace_root};
 
 /// How often the live watcher set is reconciled against live agent sessions.
 pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
@@ -41,8 +42,17 @@ const HEALTHY_UPTIME: Duration = Duration::from_secs(30);
 /// First backoff after a failed watcher, doubled per consecutive failure.
 const BACKOFF_BASE: Duration = Duration::from_secs(5);
 /// Ceiling for the spawn backoff, so a permanently-broken plugin costs one
-/// spawn every few minutes instead of one every reconcile tick.
+/// spawn every few minutes instead of one every reconcile tick. Also how often
+/// a missing bundle or `pragma-watch` binary is re-checked.
 const BACKOFF_MAX: Duration = Duration::from_mins(5);
+/// How often an unchanged failure is logged again while it persists.
+const LOG_REPEAT_EVERY: Duration = Duration::from_hours(1);
+/// Pids of the watchers this server started, beside the socket, so a server
+/// that died without stopping them can reap them on its next boot.
+const PID_FILE: &str = "watchers.pids";
+/// Process name a reaped orphan must still carry (release builds only: a dev
+/// watcher runs as `bun`, a name too common to kill by pid).
+const WATCHER_PROCESS_NAME: &str = "pragma-watch";
 
 /// How long after a launch is prepared its watcher is still handed the launch
 /// selection. Short on purpose: a harness that takes its model through the TUI
@@ -82,40 +92,34 @@ struct WatcherChild {
     child: Child,
 }
 
-#[derive(Default)]
-struct SpawnBackoff {
-    failures: u32,
-    last_attempt: Option<Instant>,
-}
-
-impl SpawnBackoff {
-    fn ready(&self) -> bool {
-        let Some(last) = self.last_attempt else {
-            return true;
-        };
-        if self.failures == 0 {
-            return true;
-        }
-        let delay = BACKOFF_BASE
-            .saturating_mul(1_u32 << (self.failures - 1).min(6))
-            .min(BACKOFF_MAX);
-        last.elapsed() >= delay
-    }
-}
-
 /// Owns every watcher process this server started, keyed by session/tab id.
 pub struct WatcherSupervisor {
     server_dir: PathBuf,
     children: Mutex<HashMap<String, WatcherChild>>,
-    backoff: Mutex<HashMap<String, SpawnBackoff>>,
+    /// Per-session spawn backoff; a missing bundle or binary opens its circuit.
+    backoff: Mutex<HashMap<String, Backoff>>,
+    /// De-duplicates per-agent and per-session failure lines.
+    log: LogGate,
+}
+
+/// Why a watcher could not be started this tick.
+enum SpawnFailure {
+    /// The plugin declares no watcher for this agent: nothing to supervise.
+    NoWatcher,
+    /// Will not fix itself until a file appears (bundle or binary missing).
+    Permanent,
+    /// Worth retrying with backoff.
+    Transient,
 }
 
 impl WatcherSupervisor {
     pub fn new(server_dir: PathBuf) -> Self {
+        reap_orphans(&server_dir);
         Self {
             server_dir,
             children: Mutex::new(HashMap::new()),
             backoff: Mutex::new(HashMap::new()),
+            log: LogGate::new(LOG_REPEAT_EVERY),
         }
     }
 
@@ -125,9 +129,7 @@ impl WatcherSupervisor {
     /// one" is the closest the host can get to "was this delivered" without a
     /// harness-level acknowledgement.
     pub fn is_watching(&self, tab_id: &str) -> bool {
-        self.children
-            .lock()
-            .is_ok_and(|children| children.contains_key(tab_id))
+        lock(&self.children).contains_key(tab_id)
     }
 
     /// Stops the watcher attached to this session, so the next reconcile
@@ -135,21 +137,20 @@ impl WatcherSupervisor {
     /// running calls this: only a watcher started with the launch receives its
     /// selection.
     pub fn restart(&self, tab_id: &str) {
-        let removed = self
-            .children
-            .lock()
-            .ok()
-            .and_then(|mut children| children.remove(tab_id));
+        let removed = lock(&self.children).remove(tab_id);
         if let Some(mut entry) = removed {
             stop_child(&mut entry.child);
         }
+        // A deliberate restart is not a failure to back off from.
+        lock(&self.backoff).remove(tab_id);
+        self.record_pids();
     }
 
     /// Brings the running watcher set in line with `desired`: reaps exited
     /// children, stops watchers whose session ended or whose agent changed,
     /// replaces watchers holding stale gateway credentials, and starts the
     /// missing ones. Best-effort throughout — a watcher that cannot start logs
-    /// and is retried with backoff; the agent session itself keeps running.
+    /// once and is retried with backoff; the agent session itself keeps running.
     ///
     /// `launch_selection` is asked only for a watcher about to start, and
     /// returns the JSON launch selection it should be handed, if any.
@@ -160,34 +161,80 @@ impl WatcherSupervisor {
         launch_selection: &dyn Fn(&DesiredWatcher) -> Option<String>,
     ) {
         let gateway = gateway_credentials(&self.server_dir);
-        let Ok(mut children) = self.children.lock() else {
-            return;
-        };
+        let mut children = lock(&self.children);
+        let before = running_pids(&children);
         self.reap_exited(&mut children);
         retain_desired(&mut children, desired, gateway.as_ref());
-        let Some(gateway) = gateway else {
-            if !desired.is_empty() && !children.is_empty() {
-                // Only noteworthy while watchers are already running: at
-                // startup the gateway routinely appears a moment later.
-                eprintln!("watchers: gateway discovery is unavailable; not starting watchers");
-            }
-            return;
-        };
+        self.forget_gone_sessions(desired);
+        if let Some(gateway) = gateway {
+            self.log.recovered(
+                "gateway",
+                "watchers: gateway discovery is available again; starting watchers",
+            );
+            self.start_missing(&mut children, plugins, desired, &gateway, launch_selection);
+        } else if !desired.is_empty() && !children.is_empty() {
+            // Only noteworthy while watchers are already running: at
+            // startup the gateway routinely appears a moment later.
+            self.log.failure(
+                "gateway",
+                "watchers: gateway discovery is unavailable; not starting watchers",
+            );
+        }
+        let after = running_pids(&children);
+        drop(children);
+        if before != after {
+            self.record_pids();
+        }
+    }
+
+    fn start_missing(
+        &self,
+        children: &mut HashMap<String, WatcherChild>,
+        plugins: &PluginsRegistry,
+        desired: &[DesiredWatcher],
+        gateway: &GatewayCredentials,
+        launch_selection: &dyn Fn(&DesiredWatcher) -> Option<String>,
+    ) {
+        let now = Instant::now();
         for entry in desired {
             if children.contains_key(&entry.tab_id) {
                 continue;
             }
-            if !self.backoff_ready(&entry.tab_id) {
+            if !lock(&self.backoff)
+                .get(&entry.tab_id)
+                .is_none_or(|backoff| backoff.ready(now))
+            {
                 continue;
             }
             let selection = launch_selection(entry);
-            match Self::spawn(plugins, entry, &gateway, selection.as_deref()) {
-                Some(child) => {
+            match self.spawn(plugins, entry, gateway, selection.as_deref()) {
+                Ok(child) => {
                     children.insert(entry.tab_id.clone(), child);
                 }
-                None => self.record_failure(&entry.tab_id),
+                Err(SpawnFailure::NoWatcher) => {}
+                Err(SpawnFailure::Permanent) => {
+                    lock(&self.backoff)
+                        .entry(entry.tab_id.clone())
+                        .or_insert_with(new_backoff)
+                        .tripped(now);
+                }
+                Err(SpawnFailure::Transient) => {
+                    lock(&self.backoff)
+                        .entry(entry.tab_id.clone())
+                        .or_insert_with(new_backoff)
+                        .failed(now);
+                }
             }
         }
+    }
+
+    /// Drops backoff and log state for sessions that no longer want a watcher,
+    /// so neither grows with every session the server has ever seen.
+    fn forget_gone_sessions(&self, desired: &[DesiredWatcher]) {
+        let wanted = |tab_id: &str| desired.iter().any(|entry| entry.tab_id == tab_id);
+        lock(&self.backoff).retain(|tab_id, _| wanted(tab_id));
+        self.log
+            .retain(|key| key.strip_prefix("exit:").is_none_or(&wanted));
     }
 
     /// Drops children that already exited, recording whether they died fast
@@ -199,62 +246,67 @@ impl WatcherSupervisor {
                 matches!(entry.child.try_wait(), Ok(Some(_)) | Err(_)).then(|| tab_id.clone())
             })
             .collect();
+        let now = Instant::now();
         for tab_id in exited {
-            let Some(entry) = children.remove(&tab_id) else {
+            let Some(mut entry) = children.remove(&tab_id) else {
                 continue;
             };
+            // Reaps it; and kills it if `try_wait` errored on a live process.
+            stop_child(&mut entry.child);
+            let key = format!("exit:{tab_id}");
             if entry.started.elapsed() < HEALTHY_UPTIME {
-                eprintln!(
-                    "watchers: watcher for {} ({}) exited after {:?}; agent replies from a phone \
-                     will not reach it until it restarts",
-                    tab_id,
-                    entry.agent_id,
-                    entry.started.elapsed()
+                // No uptime in the message: it differs every time and would
+                // defeat the de-duplication.
+                self.log.failure(
+                    &key,
+                    &format!(
+                        "watchers: watcher for {} ({}) keeps exiting soon after starting; agent \
+                         replies from a phone will not reach it until it stays up (retrying with \
+                         backoff)",
+                        tab_id, entry.agent_id
+                    ),
                 );
-                self.record_failure(&tab_id);
+                lock(&self.backoff)
+                    .entry(tab_id)
+                    .or_insert_with(new_backoff)
+                    .failed(now);
             } else {
-                self.clear_failures(&tab_id);
+                self.log.clear(&key);
+                lock(&self.backoff).remove(&tab_id);
             }
         }
     }
 
-    fn backoff_ready(&self, tab_id: &str) -> bool {
-        self.backoff
-            .lock()
-            .ok()
-            .is_none_or(|backoff| backoff.get(tab_id).is_none_or(SpawnBackoff::ready))
-    }
-
-    fn record_failure(&self, tab_id: &str) {
-        if let Ok(mut backoff) = self.backoff.lock() {
-            let entry = backoff.entry(tab_id.to_string()).or_default();
-            entry.failures = entry.failures.saturating_add(1);
-            entry.last_attempt = Some(Instant::now());
-        }
-    }
-
-    fn clear_failures(&self, tab_id: &str) {
-        if let Ok(mut backoff) = self.backoff.lock() {
-            backoff.remove(tab_id);
-        }
-    }
-
-    /// Starts one watcher, returning `None` when the plugin declares none, the
-    /// bundle is missing, or the process could not be spawned.
+    /// Starts one watcher.
     fn spawn(
+        &self,
         plugins: &PluginsRegistry,
         entry: &DesiredWatcher,
         gateway: &GatewayCredentials,
         selection: Option<&str>,
-    ) -> Option<WatcherChild> {
-        let watcher = watcher_spec(plugins, &entry.agent_id)?;
+    ) -> Result<WatcherChild, SpawnFailure> {
+        let watcher = watcher_spec(plugins, &entry.agent_id).ok_or(SpawnFailure::NoWatcher)?;
+        let bundle_key = format!("bundle:{}", entry.agent_id);
         if !Path::new(&watcher.main_path).is_file() {
-            eprintln!(
-                "watchers: bundle missing at {} for agent {}; phone replies cannot reach it",
-                watcher.main_path, entry.agent_id
+            self.log.failure(
+                &bundle_key,
+                &format!(
+                    "watchers: bundle missing at {} for agent {}; phone replies cannot reach it \
+                     (re-checked every {}s)",
+                    watcher.main_path,
+                    entry.agent_id,
+                    BACKOFF_MAX.as_secs()
+                ),
             );
-            return None;
+            return Err(SpawnFailure::Permanent);
         }
+        self.log.recovered(
+            &bundle_key,
+            &format!(
+                "watchers: bundle for agent {} is back at {}",
+                entry.agent_id, watcher.main_path
+            ),
+        );
         let mut command = watcher_command();
         command
             .args(["--pluginId", &watcher.plugin_id])
@@ -270,24 +322,86 @@ impl WatcherSupervisor {
         if let Some(selection) = selection {
             command.args(["--selection", selection]);
         }
+        // No pipes: stdout is discarded and stderr goes straight to the
+        // server log, so nothing here can fill up and stall the watcher.
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
         match command.spawn() {
-            Ok(child) => Some(WatcherChild {
-                agent_id: entry.agent_id.clone(),
-                gateway: gateway.clone(),
-                started: Instant::now(),
-                child,
-            }),
-            Err(error) => {
-                eprintln!(
-                    "watchers: failed to spawn watcher for agent {}: {error}",
-                    entry.agent_id
-                );
-                None
+            Ok(child) => {
+                self.log
+                    .recovered("spawn", "watchers: pragma-watch can be started again");
+                Ok(WatcherChild {
+                    agent_id: entry.agent_id.clone(),
+                    gateway: gateway.clone(),
+                    started: Instant::now(),
+                    child,
+                })
             }
+            Err(error) => {
+                let permanent = matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                );
+                self.log.failure(
+                    "spawn",
+                    &format!("watchers: failed to spawn pragma-watch: {error}"),
+                );
+                Err(if permanent {
+                    SpawnFailure::Permanent
+                } else {
+                    SpawnFailure::Transient
+                })
+            }
+        }
+    }
+
+    /// Records the running watchers' pids for [`reap_orphans`]. Best-effort.
+    fn record_pids(&self) {
+        let pids: Vec<String> = lock(&self.children)
+            .values()
+            .map(|entry| entry.child.id().to_string())
+            .collect();
+        let _ = std::fs::write(self.server_dir.join(PID_FILE), pids.join("\n"));
+    }
+}
+
+/// The running watchers' pids, sorted so two snapshots compare by content.
+fn running_pids(children: &HashMap<String, WatcherChild>) -> Vec<u32> {
+    let mut pids: Vec<u32> = children.values().map(|entry| entry.child.id()).collect();
+    pids.sort_unstable();
+    pids
+}
+
+fn new_backoff() -> Backoff {
+    Backoff::new(BACKOFF_BASE, BACKOFF_MAX)
+}
+
+/// Kills watchers a previous server on this channel started and never
+/// stopped (it crashed, was killed, or exited without stopping them). Left running, each would keep typing
+/// phone replies into the restored session alongside its replacement.
+///
+/// Release builds only, and only a pid that still runs `pragma-watch`: a dev
+/// watcher is a `bun` process, and a recycled pid must never take down an
+/// unrelated program.
+fn reap_orphans(server_dir: &Path) {
+    let path = server_dir.join(PID_FILE);
+    let Ok(contents) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let _ = std::fs::remove_file(&path);
+    if cfg!(debug_assertions) {
+        return;
+    }
+    for pid in contents
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+    {
+        if pid != std::process::id()
+            && pragma_platform::process::is_running(pid, WATCHER_PROCESS_NAME)
+        {
+            let _ = pragma_platform::process::kill_tree(pid);
         }
     }
 }
@@ -333,8 +447,12 @@ fn is_current(
     wanted && gateway.is_none_or(|gateway| gateway == watcher_gateway)
 }
 
+/// Kills a watcher with anything it started, then reaps it.
 fn stop_child(child: &mut Child) {
-    let _ = child.kill();
+    if matches!(child.try_wait(), Ok(None)) {
+        let _ = pragma_platform::process::kill_tree(child.id());
+        let _ = child.kill();
+    }
     let _ = child.wait();
 }
 
@@ -374,7 +492,7 @@ fn watcher_command() -> Command {
             .current_dir(workspace_root());
         command
     } else {
-        pragma_platform::process::command(sidecar_executable("pragma-watch"))
+        pragma_platform::process::command(sidecar_executable(&executable_name("pragma-watch")))
     }
 }
 
@@ -383,7 +501,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        gateway_credentials, is_current, DesiredWatcher, GatewayCredentials, SpawnBackoff,
+        gateway_credentials, is_current, new_backoff, reap_orphans, DesiredWatcher,
+        GatewayCredentials, WatcherSupervisor, PID_FILE,
     };
 
     fn credentials(port: u16) -> GatewayCredentials {
@@ -481,16 +600,45 @@ mod tests {
 
     #[test]
     fn backoff_delays_a_retry_after_a_failure() {
-        assert!(SpawnBackoff::default().ready());
-        let failed = SpawnBackoff {
-            failures: 1,
-            last_attempt: Some(Instant::now()),
-        };
-        assert!(!failed.ready());
-        let elapsed = SpawnBackoff {
-            failures: 1,
-            last_attempt: Instant::now().checked_sub(Duration::from_mins(1)),
-        };
-        assert!(elapsed.ready());
+        let now = Instant::now();
+        let mut backoff = new_backoff();
+        assert!(backoff.ready(now));
+        backoff.failed(now);
+        assert!(!backoff.ready(now));
+        assert!(backoff.ready(now + Duration::from_mins(1)));
+    }
+
+    /// A missing bundle is re-checked at the cap rate, not every reconcile.
+    #[test]
+    fn a_missing_bundle_waits_out_the_full_cap() {
+        let now = Instant::now();
+        let mut backoff = new_backoff();
+        backoff.tripped(now);
+        assert!(!backoff.ready(now + Duration::from_mins(4)));
+        assert!(backoff.ready(now + Duration::from_mins(5)));
+    }
+
+    #[test]
+    fn backoff_state_is_dropped_with_its_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let supervisor = WatcherSupervisor::new(dir.path().to_path_buf());
+        super::lock(&supervisor.backoff).insert("gone".to_string(), new_backoff());
+        super::lock(&supervisor.backoff).insert("kept".to_string(), new_backoff());
+        supervisor.forget_gone_sessions(&[desired("kept", "pragma.x")]);
+        let backoff = super::lock(&supervisor.backoff);
+        assert!(backoff.contains_key("kept"));
+        assert!(!backoff.contains_key("gone"));
+    }
+
+    /// The pid record is consumed on boot, so a stale one is never reused; a
+    /// pid that is not a `pragma-watch` process is left alone.
+    #[test]
+    fn orphan_reaping_consumes_the_pid_record_and_spares_other_processes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(PID_FILE);
+        std::fs::write(&path, format!("{}\nnot-a-pid\n", std::process::id())).expect("write");
+        reap_orphans(dir.path());
+        assert!(!path.exists());
+        // Still here: this test process was listed and must not be killed.
     }
 }

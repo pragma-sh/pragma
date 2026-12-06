@@ -1,24 +1,19 @@
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::Shutdown;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
 
 use pragma_client::{ClientError, LocalServerConfig, PragmaClient, SpawnOptions};
 use pragma_constants::CONSTANTS;
 use pragma_platform::ipc::LocalStream;
-use pragma_platform::process;
 use pragma_protocol::{read_frame, EventFrame, Frame, ProtocolEventKind, ServerFrame};
 use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
 
 use crate::error::{AppError, AppResult};
-
-const GATEWAY_READY_TIMEOUT: Duration = Duration::from_secs(5);
-const GATEWAY_READY_POLL: Duration = Duration::from_millis(100);
+pub use crate::gateway_process::GatewayConnectionInfo;
+use crate::gateway_process::GatewaySupervisor;
 
 /// Live per-session event-stream connections, tracked so a disposed or
 /// re-attached terminal can have its Rust-side `LocalStream` shut down
@@ -37,17 +32,6 @@ struct TrackedSessionStream {
 type SessionStreams = Arc<Mutex<HashMap<String, TrackedSessionStream>>>;
 type FileStreams = Arc<Mutex<HashMap<u64, LocalStream>>>;
 
-/// Connection details for the local HTTP gateway, returned to the frontend so
-/// in-webview clients (e.g. the plugin SDK bridge) can call the HTTP API.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GatewayConnectionInfo {
-    /// Gateway HTTP origin, e.g. `http://127.0.0.1:49152`.
-    pub base_url: String,
-    /// Bearer token expected in the gateway's authorization header.
-    pub token: String,
-}
-
 /// Tauri-facing PTY adapter. Transport, bootstrap, and frame request logic live
 /// in `pragma-client`; this wrapper only bridges raw server frames to the
 /// webview channel shape expected by the frontend.
@@ -56,10 +40,8 @@ pub struct PtyClient {
     inner: PragmaClient,
     session_streams: SessionStreams,
     file_streams: FileStreams,
-    /// The app's bundled resource directory, where the staged Pragma Go web
-    /// bundle lives. Kept here because the gateway is spawned long after
-    /// startup and needs to be told where to serve `/web` from.
-    resource_dir: Option<PathBuf>,
+    /// Starts and restarts the local HTTP gateway in front of this server.
+    gateway: GatewaySupervisor,
 }
 
 /// Control events forwarded to the webview as JSON over the PTY channel.
@@ -99,20 +81,24 @@ impl PtyClient {
         resource_dir: Option<PathBuf>,
         cli_path: Option<PathBuf>,
     ) -> Self {
+        let inner = PragmaClient::new_local(
+            LocalServerConfig::new(
+                app_data_dir,
+                channel,
+                workspace_root(),
+                cfg!(debug_assertions),
+                resource_dir.clone(),
+            )
+            .with_cli_path(cli_path),
+        );
+        // The gateway is spawned long after startup and needs to be told
+        // where the staged Pragma Go web bundle lives to serve `/web`.
+        let gateway = GatewaySupervisor::new(inner.socket_path(), resource_dir);
         Self {
-            inner: PragmaClient::new_local(
-                LocalServerConfig::new(
-                    app_data_dir,
-                    channel,
-                    workspace_root(),
-                    cfg!(debug_assertions),
-                    resource_dir.clone(),
-                )
-                .with_cli_path(cli_path),
-            ),
+            inner,
             session_streams: Arc::new(Mutex::new(HashMap::new())),
             file_streams: Arc::new(Mutex::new(HashMap::new())),
-            resource_dir,
+            gateway,
         }
     }
 
@@ -121,13 +107,13 @@ impl PtyClient {
     /// managed-local client, this never spawns or replaces the server.
     pub fn new_socket(socket_path: PathBuf) -> Self {
         Self {
-            inner: PragmaClient::new_socket(socket_path),
-            session_streams: Arc::new(Mutex::new(HashMap::new())),
-            file_streams: Arc::new(Mutex::new(HashMap::new())),
             // A bridged remote host runs its own gateway, served by that host's
             // own install; this client never spawns one, so it has no bundle to
             // point at.
-            resource_dir: None,
+            gateway: GatewaySupervisor::new(socket_path.clone(), None),
+            inner: PragmaClient::new_socket(socket_path),
+            session_streams: Arc::new(Mutex::new(HashMap::new())),
+            file_streams: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -355,40 +341,18 @@ impl PtyClient {
     ///
     /// The gateway writes `gateway.json` beside `daemon.sock`; `pragma-server`
     /// reads that file when spawning shells and injects `PRAGMA_GATEWAY_*` only
-    /// into Pragma-owned terminal sessions.
+    /// into Pragma-owned terminal sessions. Fails fast while a previous start
+    /// failure is backing off (see `gateway_process`).
     pub fn ensure_gateway(&self) -> AppResult<()> {
         let _stream = self.inner.connect_with_spawn()?;
-        let socket_path = self.inner.socket_path();
-        let discovery_path = gateway_discovery_path(&socket_path);
-        if gateway_discovery_healthy(&discovery_path) {
-            return Ok(());
-        }
-        Self::spawn_gateway(&socket_path, self.resource_dir.as_deref())?;
-        wait_for_gateway_ready(&discovery_path)
+        self.gateway.ensure()
     }
 
     /// Ensures the gateway is running and returns its connection info so the
     /// frontend (e.g. the plugin SDK bridge) can talk to the local HTTP API.
     pub fn gateway_connection_info(&self) -> AppResult<GatewayConnectionInfo> {
-        self.ensure_gateway()?;
-        let discovery_path = gateway_discovery_path(&self.inner.socket_path());
-        let contents = std::fs::read_to_string(&discovery_path)?;
-        let value: serde_json::Value = serde_json::from_str(&contents)?;
-        let port = value
-            .get("port")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|port| u16::try_from(port).ok())
-            .ok_or_else(|| AppError::Daemon("gateway discovery file has no port".to_string()))?;
-        let token = value
-            .get("token")
-            .and_then(serde_json::Value::as_str)
-            .filter(|token| !token.is_empty())
-            .ok_or_else(|| AppError::Daemon("gateway discovery file has no token".to_string()))?
-            .to_string();
-        Ok(GatewayConnectionInfo {
-            base_url: format!("http://127.0.0.1:{port}"),
-            token,
-        })
+        let _stream = self.inner.connect_with_spawn()?;
+        self.gateway.connection_info()
     }
 
     /// Regenerates the gateway bearer token: kills the running gateway, deletes
@@ -396,13 +360,8 @@ impl PtyClient {
     /// a fresh token is minted. Devices paired with the old token are rejected
     /// until they re-pair.
     pub fn regenerate_gateway_token(&self) -> AppResult<GatewayConnectionInfo> {
-        let socket_path = self.inner.socket_path();
-        let discovery_path = gateway_discovery_path(&socket_path);
-        kill_running_gateway(&discovery_path);
-        let token_path = socket_path.with_file_name(CONSTANTS.gateway.token_file.as_str());
-        let _ = std::fs::remove_file(&token_path);
-        let _ = std::fs::remove_file(&discovery_path);
-        self.gateway_connection_info()
+        let _stream = self.inner.connect_with_spawn()?;
+        self.gateway.regenerate_token()
     }
 
     /// Lists mobile installations that have successfully authenticated with the gateway.
@@ -433,46 +392,6 @@ impl PtyClient {
 
     pub(crate) fn connect_with_spawn(&self) -> AppResult<LocalStream> {
         Ok(self.inner.connect_with_spawn()?)
-    }
-
-    fn spawn_gateway(socket_path: &Path, resource_dir: Option<&Path>) -> AppResult<()> {
-        let mut command = if cfg!(debug_assertions) {
-            let mut command = Command::new(cargo_executable());
-            command.args(["run", "-p", "pragma-gateway", "--", "--socket"]);
-            command.arg(socket_path);
-            command.current_dir(workspace_root());
-            command
-        } else {
-            let mut command = Command::new(sidecar_executable("pragma-gateway"));
-            command.arg("--socket").arg(socket_path);
-            command
-        };
-        // Where the gateway serves the Pragma Go web app from. A dev build has
-        // no staged bundle, and a release install whose resources are missing
-        // simply serves no `/web` — neither case stops the gateway.
-        if let Some(web_root) = resource_dir.map(web_bundle_dir) {
-            if web_root.is_dir() {
-                command.arg("--web-root").arg(web_root);
-            }
-        }
-        command.stdin(Stdio::null());
-        pragma_platform::process::hide_console(&mut command);
-        if let Ok(log_file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(gateway_log_path(socket_path))
-        {
-            if let Ok(stderr) = log_file.try_clone() {
-                command.stdout(log_file).stderr(stderr);
-            }
-        } else {
-            command.stdout(Stdio::null()).stderr(Stdio::null());
-        }
-        let mut child = command.spawn()?;
-        thread::spawn(move || {
-            let _ = child.wait();
-        });
-        Ok(())
     }
 
     /// The host's socket, and therefore the directory holding the state it owns
@@ -509,22 +428,6 @@ pub fn instance_data_dir(app_data_dir: &Path, channel: &str) -> PathBuf {
     pragma_client::instance_data_dir(app_data_dir, channel)
 }
 
-/// Where the staged Pragma Go web bundle sits inside the resource directory.
-///
-/// Tauri lays resources out differently per bundle format — some put them at
-/// the resource root, others under a `resources/` sub-directory — so both are
-/// probed so every package format finds the web bundle.
-fn web_bundle_dir(resource_dir: &Path) -> PathBuf {
-    let relative = Path::new(CONSTANTS.gateway.web.resource_dir.as_str());
-    [
-        resource_dir.join(relative),
-        resource_dir.join("resources").join(relative),
-    ]
-    .into_iter()
-    .find(|candidate| candidate.is_dir())
-    .unwrap_or_else(|| resource_dir.join(relative))
-}
-
 pub(crate) fn sidecar_executable(name: &str) -> PathBuf {
     pragma_client::sidecar_executable(name)
 }
@@ -536,88 +439,6 @@ pub(crate) fn executable_name(name: &str) -> String {
 
 pub(crate) fn cargo_executable() -> PathBuf {
     pragma_client::cargo_executable()
-}
-
-fn gateway_discovery_path(socket_path: &Path) -> PathBuf {
-    socket_path.with_file_name(CONSTANTS.gateway.discovery_file.as_str())
-}
-
-/// Best-effort kill of the gateway process named in the discovery file. Used by
-/// token regeneration; a missing/unreadable discovery file is a no-op.
-fn kill_running_gateway(discovery_path: &Path) {
-    let Ok(contents) = std::fs::read_to_string(discovery_path) else {
-        return;
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&contents) else {
-        return;
-    };
-    let Some(pid) = value
-        .get("pid")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|pid| u32::try_from(pid).ok())
-    else {
-        return;
-    };
-    let _ = process::kill(pid);
-}
-
-fn gateway_log_path(socket_path: &Path) -> PathBuf {
-    socket_path.with_file_name("gateway.log")
-}
-
-fn wait_for_gateway_ready(path: &Path) -> AppResult<()> {
-    let deadline = Instant::now() + GATEWAY_READY_TIMEOUT;
-    while Instant::now() < deadline {
-        if gateway_discovery_healthy(path) {
-            return Ok(());
-        }
-        thread::sleep(GATEWAY_READY_POLL);
-    }
-    Err(AppError::Daemon(format!(
-        "gateway did not write discovery file at {}",
-        path.display()
-    )))
-}
-
-fn gateway_discovery_healthy(path: &Path) -> bool {
-    let Ok(contents) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&contents) else {
-        return false;
-    };
-    let Some(port) = value
-        .get("port")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|port| u16::try_from(port).ok())
-    else {
-        return false;
-    };
-    let protocol_matches = value
-        .get("protocolVersion")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|version| version == CONSTANTS.daemon.protocol_version);
-    let has_token = value
-        .get("token")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|token| !token.is_empty());
-    protocol_matches && has_token && gateway_health_probe(port)
-}
-
-fn gateway_health_probe(port: u16) -> bool {
-    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(GATEWAY_READY_POLL));
-    let _ = stream.set_write_timeout(Some(GATEWAY_READY_POLL));
-    if stream
-        .write_all(b"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        .is_err()
-    {
-        return false;
-    }
-    let mut response = String::new();
-    stream.read_to_string(&mut response).is_ok() && response.starts_with("HTTP/1.1 200")
 }
 
 pub(crate) fn workspace_root() -> PathBuf {
@@ -738,16 +559,9 @@ impl From<ClientError> for AppError {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
     use std::path::Path;
-    use std::thread;
 
-    use pragma_constants::CONSTANTS;
-
-    use super::{
-        gateway_discovery_healthy, instance_channel, instance_data_dir, PtyClient, PtyEvent,
-    };
+    use super::{instance_channel, instance_data_dir, PtyClient, PtyEvent};
 
     #[test]
     fn disconnected_event_uses_the_frontend_wire_name() {
@@ -816,46 +630,6 @@ mod tests {
             instance_data_dir(base, "pragma-dev-abc123"),
             base.join("pragma-dev-abc123"),
         );
-    }
-
-    #[test]
-    fn gateway_discovery_healthy_requires_live_gateway() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
-        let port = listener.local_addr().expect("listener addr").port();
-        let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept health probe");
-            let mut request = [0; 256];
-            let _ = stream.read(&mut request);
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                .expect("write response");
-        });
-        let dir = tempfile::tempdir().expect("temp dir");
-        let discovery_path = dir.path().join(CONSTANTS.gateway.discovery_file.as_str());
-        std::fs::write(
-            &discovery_path,
-            format!(
-                r#"{{"port":{port},"token":"secret","pid":123,"protocolVersion":"{}"}}"#,
-                CONSTANTS.daemon.protocol_version
-            ),
-        )
-        .expect("write discovery");
-
-        assert!(gateway_discovery_healthy(&discovery_path));
-        handle.join().expect("health server joined");
-    }
-
-    #[test]
-    fn gateway_discovery_healthy_rejects_stale_protocol() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let discovery_path = dir.path().join(CONSTANTS.gateway.discovery_file.as_str());
-        std::fs::write(
-            &discovery_path,
-            r#"{"port":4567,"token":"secret","pid":123,"protocolVersion":"0"}"#,
-        )
-        .expect("write discovery");
-
-        assert!(!gateway_discovery_healthy(&discovery_path));
     }
 
     #[test]

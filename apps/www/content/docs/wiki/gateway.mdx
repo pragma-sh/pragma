@@ -39,14 +39,23 @@ which is how a hand-typed host, with no QR payload to read, is version-checked a
 - The token is 48 alphanumeric characters, persisted in `gateway-token` (0600), stable
   across restarts; the app's **Regenerate token** kills the gateway and deletes the
   file. `--token` overrides.
-- `gateway.json` beside the socket records `{ port, token, localToken, pid, protocolVersion }`
-  (0600) — the discovery file everything reads. Terminal sessions get
+- `gateway.json` beside the socket records `{ port, token, localToken, pid, protocolVersion, instanceId }`
+  (0600) — the discovery file everything reads. `instanceId` is random per gateway process
+  and is echoed by `/v1/health`, so a pid is killed only while the gateway on that port
+  still reports that id. Terminal sessions get
   `PRAGMA_GATEWAY_URL`/`PRAGMA_GATEWAY_TOKEN` from it. A separate `gateway-local-token` supplies `PRAGMA_LOCAL_GATEWAY_TOKEN` only to local sessions. Computer RPC and activity require that local credential; neither pairing nor loopback source addresses convey this scope.
 - Bearer comparison is constant-time. Device identity rides headers
   (`x-pragma-device-id`, `-name`, `-platform`, `-app-version`) into a persisted device
   registry.
 - Startup conflict policy: live same-version gateway → reuse; live different-version →
   kill by **verified** pid and replace; dead file → remove.
+- A gateway exits on its own once `gateway.json` names another process, or after about a
+  minute of its server speaking a different protocol. The desktop restarts a gateway that
+  dies, with backoff, and rotates `gateway.log` past 10 MiB. The gateway never starts or
+  stops a server.
+- While the server is unreachable every `/v1` route answers `503` with code
+  `serverUnavailable`. Clients should retry. The outage is logged once when it starts and
+  once when it ends.
 
 ## The web bundle
 

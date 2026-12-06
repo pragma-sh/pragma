@@ -25,12 +25,26 @@ pub struct GatewayDiscovery {
     pub pid: u32,
     /// Pragma server protocol version this gateway expects.
     pub protocol_version: String,
+    /// Random id of this gateway process, also reported by `GET /v1/health`.
+    /// A successor kills the pid above only when the process answering on
+    /// `port` reports this same id, so a recycled pid is never signalled.
+    /// Absent from gateways that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
 }
 
 /// Generates a random bearer token.
 #[must_use]
 pub fn generate_token() -> String {
     Alphanumeric.sample_string(&mut rand::thread_rng(), 48)
+}
+
+/// Generates the random per-process id written to the discovery file and
+/// reported by `/v1/health`. Not a credential: it only tells two gateway
+/// processes apart.
+#[must_use]
+pub fn generate_instance_id() -> String {
+    Alphanumeric.sample_string(&mut rand::thread_rng(), 16)
 }
 
 /// Reads the persistent bearer token beside the socket, generating and writing
@@ -101,14 +115,21 @@ pub fn remove_stale_or_refuse(path: &Path, protocol_version: &str) -> GatewayRes
         fs::remove_file(path)?;
         return Ok(None);
     };
-    if health_probe(discovery.port) {
+    if let Some(body) = health_body(discovery.port) {
         if discovery.protocol_version == protocol_version {
             return Err(GatewayError::Http(format!(
                 "gateway already running on port {}",
                 discovery.port
             )));
         }
-        kill_stale_gateway(discovery.pid);
+        if health_matches_instance(&body, discovery.instance_id.as_deref()) {
+            kill_stale_gateway(discovery.pid);
+        } else {
+            eprintln!(
+                "not killing pid {}: port {} is served by a different gateway",
+                discovery.pid, discovery.port
+            );
+        }
     }
     fs::remove_file(path)?;
     Ok(Some(discovery.port))
@@ -122,6 +143,24 @@ fn kill_stale_gateway(pid: u32) {
     }
 }
 
+/// Whether a `/v1/health` body comes from the gateway instance `expected`
+/// names. A discovery file without an id predates instance ids, so only the
+/// process-name check in [`kill_stale_gateway`] guards it.
+fn health_matches_instance(body: &str, expected: Option<&str>) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("instanceId")
+                .and_then(serde_json::Value::as_str)
+                .map(|actual| actual == expected)
+        })
+        .unwrap_or(false)
+}
+
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
@@ -133,20 +172,24 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
-fn health_probe(port: u16) -> bool {
-    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
-        return false;
-    };
+/// Probes `GET /v1/health` on a loopback port, returning the body of a `200`.
+fn health_body(port: u16) -> Option<String> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-    if stream
+    stream
         .write_all(b"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        .is_err()
-    {
-        return false;
-    }
+        .ok()?;
     let mut response = String::new();
-    stream.read_to_string(&mut response).is_ok() && response.starts_with("HTTP/1.1 200")
+    stream.read_to_string(&mut response).ok()?;
+    if !response.starts_with("HTTP/1.1 200") {
+        return None;
+    }
+    Some(
+        response
+            .split_once("\r\n\r\n")
+            .map_or_else(String::new, |(_, body)| body.to_string()),
+    )
 }
 
 #[cfg(test)]
@@ -158,8 +201,8 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        read_discovery, read_or_create_token, remove_stale_or_refuse, verify_bearer,
-        write_discovery, GatewayDiscovery,
+        health_matches_instance, read_discovery, read_or_create_token, remove_stale_or_refuse,
+        verify_bearer, write_discovery, GatewayDiscovery,
     };
 
     /// Serves one `/v1/health` 200 response on an ephemeral port, mimicking a
@@ -186,6 +229,7 @@ mod tests {
             token: "token".to_string(),
             local_token: Some("local-token".to_string()),
             protocol_version: protocol_version.to_string(),
+            instance_id: None,
         }
     }
 
@@ -252,6 +296,16 @@ mod tests {
     }
 
     #[test]
+    fn only_the_recorded_instance_may_be_killed() {
+        let body = r#"{"status":"ok","instanceId":"abc"}"#;
+        assert!(health_matches_instance(body, Some("abc")));
+        // Another gateway now answers on the port: its pid is not ours to kill.
+        assert!(!health_matches_instance(body, Some("old")));
+        assert!(!health_matches_instance(r#"{"status":"ok"}"#, Some("abc")));
+        assert!(health_matches_instance(r#"{"status":"ok"}"#, None));
+    }
+
+    #[test]
     fn read_or_create_token_persists_and_reuses() {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("gateway-token");
@@ -288,6 +342,7 @@ mod tests {
             local_token: None,
             pid: 42,
             protocol_version: "8".to_string(),
+            instance_id: Some("instance".to_string()),
         };
         write_discovery(&path, &discovery).expect("write discovery");
         assert_eq!(read_discovery(&path).expect("read discovery"), discovery);

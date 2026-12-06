@@ -235,6 +235,86 @@ describe("assembleCatalog", () => {
     expect(catalog.agents).toEqual([]);
   });
 
+  it("does not wait on a model provider that never answers", async () => {
+    const hung = {
+      id: "hung",
+      name: "Hung",
+      launch: { command: ["hung"] },
+      models: () => new Promise(() => {}),
+      args: { model: () => [] },
+    };
+    const fine = {
+      id: "fine",
+      name: "Fine",
+      launch: { command: ["fine"] },
+      models: [{ id: "m", name: "M" }],
+      args: { model: () => [] },
+    };
+    const plugins = [plugin("p.budget", { agents: [hung, fine] })];
+    const errors: string[] = [];
+    const cold = await assembleCatalog(
+      plugins,
+      ctx,
+      (_p, agentId) => errors.push(agentId),
+      undefined,
+      {
+        modelsMs: 10,
+      },
+    );
+    expect(cold.catalog.agents.map((agent) => agent.id)).toEqual(["p.budget.fine"]);
+    expect(cold.failures).toBe(1);
+    expect(errors).toEqual(["hung"]);
+    expect(cold.pending).toBeInstanceOf(Promise);
+
+    // With a last-good entry, the overrun reuses it instead of dropping the agent.
+    const previous = {
+      catalog: {
+        agents: [
+          {
+            id: "p.budget.hung",
+            name: "Hung",
+            pluginId: "p.budget",
+            scope: "global" as const,
+            root: "/project",
+            models: [{ id: "old", name: "Old" }],
+            launch: { commands: [] },
+          },
+        ],
+      },
+      assets: {},
+    };
+    const warm = await assembleCatalog(plugins, ctx, () => {}, previous, { modelsMs: 10 });
+    expect(warm.catalog.agents.map((agent) => agent.id)).toEqual([
+      "p.budget.hung",
+      "p.budget.fine",
+    ]);
+  });
+
+  it("joins a model provider still running instead of invoking it again", async () => {
+    let calls = 0;
+    let release: ((models: { id: string; name: string }[]) => void) | undefined;
+    const slow = {
+      id: "joined",
+      name: "Joined",
+      launch: { command: ["joined"] },
+      models: () => {
+        calls += 1;
+        return new Promise((resolve) => {
+          release = resolve;
+        });
+      },
+      args: { model: () => [] },
+    };
+    const plugins = [plugin("p.join", { agents: [slow] })];
+    await assembleCatalog(plugins, ctx, () => {}, undefined, { modelsMs: 5 });
+    await assembleCatalog(plugins, ctx, () => {}, undefined, { modelsMs: 5 });
+    expect(calls).toBe(1);
+
+    release?.([{ id: "m", name: "M" }]);
+    const after = await assembleCatalog(plugins, ctx, () => {}, undefined, { modelsMs: 5_000 });
+    expect(after.catalog.agents[0]?.models).toEqual([{ id: "m", name: "M" }]);
+  });
+
   it("resolves model providers concurrently while preserving agent order", async () => {
     let releaseFirst: (() => void) | undefined;
     let secondStarted = false;
