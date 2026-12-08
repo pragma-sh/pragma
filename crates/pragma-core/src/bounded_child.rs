@@ -10,10 +10,10 @@
 //! kills the child (and, optionally, its process tree) on overrun, always
 //! reaps it, and keeps at most a fixed number of output bytes.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::process::{Child, ExitStatus};
 use std::sync::mpsc::{self, Receiver};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// How often the caller checks whether the child has exited.
@@ -58,6 +58,8 @@ pub enum RunError {
     TimedOut(Duration),
     /// Its status could not be read; it was killed.
     Wait(String),
+    /// A pipe worker thread could not be started; the child was killed.
+    Thread(String),
 }
 
 impl std::fmt::Display for RunError {
@@ -65,6 +67,7 @@ impl std::fmt::Display for RunError {
         match self {
             Self::TimedOut(limit) => write!(formatter, "timed out after {}s", limit.as_secs()),
             Self::Wait(error) => write!(formatter, "wait: {error}"),
+            Self::Thread(error) => write!(formatter, "pipe worker: {error}"),
         }
     }
 }
@@ -81,24 +84,17 @@ pub fn run(
     // Every pipe is serviced on its own thread so a child that stops reading
     // or floods one stream can never deadlock the caller; the deadline below
     // is the only thing the caller waits on.
-    let stdin = child.stdin.take();
-    let writer = match (stdin, stdin_data) {
-        (Some(mut stdin), Some(data)) => Some(thread::spawn(move || {
-            // A child that dies early closes the pipe; that is reported
-            // through its exit status instead.
-            let _ = stdin.write_all(&data);
-        })),
-        // Dropping an unused stdin closes it, so a child reading to EOF ends.
-        _ => None,
+    //
+    // Workers are created fallibly: a host out of threads must fail this one
+    // request, not panic the long-lived process that called it.
+    let workers = start_workers(&mut child, stdin_data, limits);
+    let (writer, stdout, stderr) = match workers {
+        Ok(workers) => workers,
+        Err(error) => {
+            stop(&mut child, limits);
+            return Err(RunError::Thread(error.to_string()));
+        }
     };
-    let stdout = child
-        .stdout
-        .take()
-        .map(|pipe| drain(pipe, limits.max_stdout));
-    let stderr = child
-        .stderr
-        .take()
-        .map(|pipe| drain(pipe, limits.max_stderr));
 
     let deadline = Instant::now() + limits.timeout;
     let status = loop {
@@ -112,13 +108,7 @@ pub fn run(
         }
     };
     if status.is_err() {
-        if limits.kill_tree {
-            let _ = pragma_platform::process::kill_tree(child.id());
-        }
-        // Kill and reap so a hung child leaves no zombie and its pipes close,
-        // which is what lets the drain threads below finish.
-        let _ = child.kill();
-        let _ = child.wait();
+        stop(&mut child, limits);
     }
     // The writer is never joined: it ends when the child's stdin closes, and
     // a descendant holding that pipe must not hold this caller too.
@@ -134,35 +124,91 @@ pub fn run(
     })
 }
 
+/// A drain worker's eventual `(kept bytes, overflowed)`.
+type Drained = Receiver<(Vec<u8>, bool)>;
+
+/// The stdin writer and the stdout/stderr drains, each on its own thread.
+type Workers = (Option<JoinHandle<()>>, Option<Drained>, Option<Drained>);
+
+/// Starts a worker for each pipe the caller set up. On an error the workers
+/// already started end on their own once the caller kills the child.
+fn start_workers(
+    child: &mut Child,
+    stdin_data: Option<Vec<u8>>,
+    limits: &Limits,
+) -> io::Result<Workers> {
+    let writer = match (child.stdin.take(), stdin_data) {
+        (Some(mut stdin), Some(data)) => Some(
+            thread::Builder::new()
+                .name("bounded-child-stdin".to_string())
+                .spawn(move || {
+                    // A child that dies early closes the pipe; that is
+                    // reported through its exit status instead.
+                    let _ = stdin.write_all(&data);
+                })?,
+        ),
+        // Dropping an unused stdin closes it, so a child reading to EOF ends.
+        _ => None,
+    };
+    let stdout = child
+        .stdout
+        .take()
+        .map(|pipe| drain(pipe, limits.max_stdout))
+        .transpose()?;
+    let stderr = child
+        .stderr
+        .take()
+        .map(|pipe| drain(pipe, limits.max_stderr))
+        .transpose()?;
+    Ok((writer, stdout, stderr))
+}
+
+/// Kills the child (with every descendant, at any depth, when the limits ask
+/// for it) and reaps it, so it leaves no zombie and its pipes close — which is
+/// what lets the drain workers finish.
+fn stop(child: &mut Child, limits: &Limits) {
+    if limits.kill_tree {
+        // Recursive: a sidecar's shell's grandchild would otherwise survive
+        // and keep the drains' pipes open.
+        let _ = pragma_platform::process::kill_process_tree(child.id());
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Reads a pipe to EOF on its own thread, keeping at most `limit` bytes and
 /// discarding the rest so the writer never blocks on a full pipe.
-fn drain(mut pipe: impl Read + Send + 'static, limit: usize) -> Receiver<(Vec<u8>, bool)> {
+fn drain(mut pipe: impl Read + Send + 'static, limit: usize) -> io::Result<Drained> {
     let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let mut kept = Vec::new();
-        let mut overflowed = false;
-        let mut buffer = vec![0_u8; 16 * 1024];
-        loop {
-            match pipe.read(&mut buffer) {
-                Ok(0) | Err(_) => break,
-                Ok(read) => {
-                    let chunk = buffer.get(..read).unwrap_or_default();
-                    let room = limit.saturating_sub(kept.len());
-                    if chunk.len() > room {
-                        overflowed = true;
+    thread::Builder::new()
+        .name("bounded-child-drain".to_string())
+        .spawn(move || {
+            let mut kept = Vec::new();
+            let mut overflowed = false;
+            let mut buffer = vec![0_u8; 16 * 1024];
+            loop {
+                match pipe.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        let chunk = buffer.get(..read).unwrap_or_default();
+                        let room = limit.saturating_sub(kept.len());
+                        if chunk.len() > room {
+                            overflowed = true;
+                        }
+                        kept.extend_from_slice(
+                            chunk.get(..room.min(chunk.len())).unwrap_or_default(),
+                        );
                     }
-                    kept.extend_from_slice(chunk.get(..room.min(chunk.len())).unwrap_or_default());
                 }
             }
-        }
-        let _ = sender.send((kept, overflowed));
-    });
-    receiver
+            let _ = sender.send((kept, overflowed));
+        })?;
+    Ok(receiver)
 }
 
 /// Waits for a drain thread until `deadline`; a pipe still held open past it
 /// yields nothing rather than blocking the caller.
-fn join_drain(receiver: Option<Receiver<(Vec<u8>, bool)>>, deadline: Instant) -> (Vec<u8>, bool) {
+fn join_drain(receiver: Option<Drained>, deadline: Instant) -> (Vec<u8>, bool) {
     receiver
         .and_then(|receiver| {
             receiver
@@ -232,6 +278,22 @@ mod tests {
             run(sh("sleep 60"), None, &limits(Duration::from_millis(300))).expect_err("timeout");
         assert_eq!(error, RunError::TimedOut(Duration::from_millis(300)));
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_timeout_kills_grandchildren_holding_the_pipes() {
+        // `sleep` is the child's grandchild (`; true` stops the inner shell
+        // exec'ing it) and inherits stdout. A one-generation kill leaves it
+        // holding the pipe, so the caller would sit out the whole pipe grace.
+        let started = Instant::now();
+        let error = run(
+            sh("sh -c 'sleep 60; true' & wait"),
+            None,
+            &limits(Duration::from_millis(300)),
+        )
+        .expect_err("timeout");
+        assert_eq!(error, RunError::TimedOut(Duration::from_millis(300)));
+        assert!(started.elapsed() < super::PIPE_GRACE);
     }
 
     #[test]

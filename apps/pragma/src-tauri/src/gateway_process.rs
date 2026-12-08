@@ -211,9 +211,17 @@ impl GatewaySupervisor {
     /// verified), deletes the persistent token file plus the stale discovery
     /// file, then respawns so a fresh token is minted. Devices paired with the
     /// old token are rejected until they re-pair.
+    ///
+    /// Fails, changing nothing, unless the old gateway is proven stopped: it
+    /// holds the old token in memory, so reporting success while it still
+    /// runs would leave every paired device authorized.
     pub fn regenerate_token(&self) -> AppResult<GatewayConnectionInfo> {
         let discovery_path = self.discovery_path();
-        kill_verified_gateway(&discovery_path);
+        stop_verified_gateway(&discovery_path).map_err(|reason| {
+            AppError::Daemon(format!(
+                "could not regenerate the gateway token: {reason}; try again"
+            ))
+        })?;
         let token_path = self
             .socket_path
             .with_file_name(CONSTANTS.gateway.token_file.as_str());
@@ -408,29 +416,54 @@ pub(crate) fn discovery_healthy(path: &Path) -> bool {
         && health_body(discovery.port).is_some()
 }
 
-/// Kills the gateway named in the discovery file, but only once it is proven
-/// to be that gateway: the process answering on the advertised port must
-/// report the discovery file's `instanceId` (when the gateway records one),
-/// and the pid must still name a `pragma-gateway` binary. Anything else —
-/// a dead gateway whose pid was recycled, another channel's gateway that
-/// reused the port — is left alone. A missing or unreadable file is a no-op.
-fn kill_verified_gateway(discovery_path: &Path) {
+/// Stops the gateway named in the discovery file and waits for it to exit,
+/// killing it only once it is proven to be that gateway: the process
+/// answering on the advertised port must report the discovery file's
+/// `instanceId` (when the gateway records one), and the pid must still name a
+/// `pragma-gateway` binary. A dead gateway whose pid was recycled, or another
+/// channel's gateway that reused the port, is left alone.
+///
+/// `Ok` means no gateway of this file still serves its token: it was stopped,
+/// or it was not running. `Err` (with the reason) means one may still be — it
+/// is alive but did not answer its health probe (it may only be slow), cannot
+/// be identified, or did not exit — so the caller must not report its token
+/// as revoked.
+fn stop_verified_gateway(discovery_path: &Path) -> Result<(), String> {
     let Some(discovery) = read_discovery(discovery_path) else {
-        return;
+        return Ok(());
     };
-    let Some(pid) = discovery.pid else {
-        return;
-    };
+    let alive = |pid: u32| process::is_running(pid, GATEWAY_PROCESS_NAME);
     let Some(body) = health_body(discovery.port) else {
-        return;
+        return match discovery.pid {
+            Some(pid) if alive(pid) => Err(format!(
+                "pragma-gateway pid {pid} is running but did not answer its health check"
+            )),
+            // Not answering and not running: nothing holds the old token.
+            _ => Ok(()),
+        };
     };
     if !health_matches_instance(&body, discovery.instance_id.as_deref()) {
-        log::warn!("not killing gateway pid {pid}: its port is served by a different gateway");
-        return;
+        // The recorded gateway no longer owns its port, so it serves nothing.
+        log::warn!("not killing the recorded gateway: its port is served by a different gateway");
+        return Ok(());
     }
-    if process::is_running(pid, GATEWAY_PROCESS_NAME) {
-        let _ = process::kill(pid);
+    let Some(pid) = discovery.pid else {
+        return Err("the running pragma-gateway recorded no pid to stop".to_string());
+    };
+    if !alive(pid) {
+        return Err(format!(
+            "pid {pid} answers as the gateway but is not a pragma-gateway process"
+        ));
     }
+    let _ = process::kill(pid);
+    let deadline = Instant::now() + GATEWAY_READY_TIMEOUT;
+    while alive(pid) {
+        if Instant::now() >= deadline {
+            return Err(format!("pragma-gateway pid {pid} did not exit"));
+        }
+        thread::sleep(GATEWAY_READY_POLL);
+    }
+    Ok(())
 }
 
 /// Whether a `/v1/health` body belongs to the gateway instance `expected`

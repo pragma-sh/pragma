@@ -295,6 +295,7 @@ fn run_helper_child(
         bounded_child::run(child, Some(stdin_data), &limits).map_err(|error| match error {
             RunError::TimedOut(limit) => RenderError::TimedOut(limit),
             RunError::Wait(error) => RenderError::Spawn(format!("wait: {error}")),
+            RunError::Thread(error) => RenderError::Spawn(format!("pipe worker: {error}")),
         })?;
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if !output.status.success() {

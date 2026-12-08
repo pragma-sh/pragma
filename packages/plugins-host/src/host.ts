@@ -103,8 +103,10 @@ export class PluginsHost {
   private loaded: LoadedState | undefined;
   /** Why the most recent import failed outright, when it did. */
   private loadError: string | undefined;
-  /** Requests waiting for the first import to finish. */
+  /** Requests waiting for the latest load's imports to finish. */
   private readyWaiters: (() => void)[] = [];
+  /** The `loadSeq` whose imports `loaded` / `loadError` reflect (0: none yet). */
+  private importedSeq = 0;
   /** Last successfully assembled catalog, the fallback for flaky providers. */
   private lastCatalog: CatalogResult | undefined;
   private queue: Promise<void> = Promise.resolve();
@@ -185,18 +187,8 @@ export class PluginsHost {
    */
   private async runLoad(command: LoadCommand, seq: number, followUp = false): Promise<void> {
     const loadId = command.loadId;
-    let state: LoadedState & { importFailures: number };
-    try {
-      state = await this.importPlugins(command);
-    } catch (error) {
-      this.loadError = describe(error);
-      this.wakeReadyWaiters();
-      this.deps.emit({ type: "loadFailed", loadId, error: this.loadError });
-      return;
-    }
-    this.loaded = state;
-    this.loadError = undefined;
-    this.wakeReadyWaiters();
+    const state = await this.importLatest(command, seq);
+    if (!state) return;
     try {
       const previous = this.lastCatalog ?? (await readSnapshot(command.catalogSnapshotPath));
       const roots = command.roots ?? [];
@@ -230,6 +222,36 @@ export class PluginsHost {
     } catch (error) {
       this.deps.emit({ type: "loadFailed", loadId, error: describe(error) });
     }
+  }
+
+  /**
+   * Imports a load's plugins and makes them what requests see, or `undefined`
+   * when it failed (reported as `loadFailed`) or a newer load superseded it.
+   * A superseded load's plugins carry its old settings and gateway credentials,
+   * so requests never see them, and its provider work is skipped so the newer
+   * load starts sooner.
+   */
+  private async importLatest(
+    command: LoadCommand,
+    seq: number,
+  ): Promise<(LoadedState & { importFailures: number }) | undefined> {
+    let state: LoadedState & { importFailures: number };
+    try {
+      state = await this.importPlugins(command);
+    } catch (error) {
+      if (seq !== this.loadSeq) return undefined;
+      this.loadError = describe(error);
+      this.importedSeq = seq;
+      this.wakeReadyWaiters();
+      this.deps.emit({ type: "loadFailed", loadId: command.loadId, error: this.loadError });
+      return undefined;
+    }
+    if (seq !== this.loadSeq) return undefined;
+    this.loaded = state;
+    this.loadError = undefined;
+    this.importedSeq = seq;
+    this.wakeReadyWaiters();
+    return state;
   }
 
   private async importPlugins(
@@ -328,12 +350,18 @@ export class PluginsHost {
     });
   }
 
-  /** The loaded plugins, waiting for the first import if none has finished yet. */
+  /**
+   * The loaded plugins, waiting for the *latest* received load's imports (never
+   * its model providers): a request that arrives mid-reload must not run
+   * against the previous load's plugins or gateway credentials.
+   */
   private async ready(): Promise<LoadedState> {
-    if (!this.loaded && this.loadError === undefined) {
+    if (this.loadSeq === 0 || this.importedSeq !== this.loadSeq) {
       await new Promise<void>((resolve) => this.readyWaiters.push(resolve));
+      // Another load may have arrived meanwhile: wait for that one too.
+      return this.ready();
     }
-    if (this.loaded) return this.loaded;
+    if (this.loadError === undefined && this.loaded) return this.loaded;
     throw new Error(`plugin catalog failed to load: ${this.loadError ?? "unknown error"}`);
   }
 

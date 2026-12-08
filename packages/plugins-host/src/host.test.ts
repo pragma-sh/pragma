@@ -180,6 +180,37 @@ describe("PluginsHost", () => {
     expect(answer?.value).toEqual([]);
   });
 
+  it("answers a request sent mid-reload with the latest load's plugins", async () => {
+    let releaseSecond: (() => void) | undefined;
+    let calls = 0;
+    const { host, events } = harness(
+      {
+        // Load 1 imports agent `one-1`; load 2 imports `one-2`, held open.
+        "p.one": () => {
+          calls += 1;
+          const plugin = agentPlugin(`one-${calls}`, [{ id: "m", name: "M" }]);
+          if (calls === 1) return Promise.resolve(plugin);
+          return new Promise((resolve) => {
+            releaseSecond = () => resolve(plugin);
+          });
+        },
+      },
+      { importMs: 5_000, modelsMs: 20, optionsMs: 20 },
+    );
+    host.handleLine(load(1));
+    await host.idle();
+    host.handleLine(load(2));
+    await until(() => releaseSecond !== undefined);
+    host.handleLine(JSON.stringify({ type: "agentResume", requestId: "r1", agentId: "one-1" }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // Load 2's imports are still running: load 1's plugins must not answer.
+    expect(events.some((event) => event.requestId === "r1")).toBe(false);
+    releaseSecond?.();
+    await until(() => events.some((event) => event.requestId === "r1"));
+    expect(events.find((event) => event.requestId === "r1")?.error).toBe("agent not found: one-1");
+  });
+
   it("reports loadFailed instead of going silent when manifests cannot be resolved", async () => {
     const events: Event[] = [];
     const host = new PluginsHost({

@@ -356,6 +356,12 @@ impl PragmaClient {
     /// running and replacing one only as this module's rules allow.
     pub(crate) fn connect_managed(&self) -> ClientResult<LocalStream> {
         let started = Instant::now();
+        // The call's hard limit. Waiting for a server to start moves the
+        // deadline below, but never past this: a server that keeps dying
+        // before it listens must still end the call, so the terminal can
+        // offer a retry instead of hanging.
+        let limit = started + self.timing.unresponsive_wait + self.spawn_wait();
+        let extend = |deadline: Instant, until: Instant| deadline.max(until).min(limit);
         let mut deadline = started + self.timing.unresponsive_wait;
         let mut backoff = self.timing.retry_initial;
         loop {
@@ -370,7 +376,7 @@ impl PragmaClient {
                     }
                     // Replaced: the next attempt finds the socket empty and
                     // starts the successor.
-                    deadline = deadline.max(Instant::now() + self.spawn_wait());
+                    deadline = extend(deadline, Instant::now() + self.spawn_wait());
                     continue;
                 }
                 Probe::Absent => {
@@ -378,8 +384,11 @@ impl PragmaClient {
                         self.on_unresponsive(pid, "it is running but refused the connection")?
                     } else {
                         self.channel_state(|state| state.unresponsive = None);
-                        if self.start_if_absent()? {
-                            deadline = deadline.max(Instant::now() + self.spawn_wait());
+                        // Anchored to when that server was spawned, not to
+                        // now: waiting on a start already underway must not
+                        // keep moving the deadline.
+                        if let Some(spawned_at) = self.start_if_absent()? {
+                            deadline = extend(deadline, spawned_at + self.spawn_wait());
                         }
                         Some(Failure::NotReachable)
                     }
@@ -398,7 +407,7 @@ impl PragmaClient {
                 }
             };
             let Some(failure) = failure else {
-                deadline = deadline.max(Instant::now() + self.spawn_wait());
+                deadline = extend(deadline, Instant::now() + self.spawn_wait());
                 continue;
             };
             let now = Instant::now();
@@ -509,29 +518,35 @@ impl PragmaClient {
 
     /// Starts a server unless one is running or already starting.
     ///
-    /// Returns whether a server is on its way, so the caller waits for it.
-    fn start_if_absent(&self) -> ClientResult<bool> {
+    /// Returns when the server on its way was spawned — by this call or by
+    /// one already underway — so the caller waits for it, or `None` when none
+    /// is starting.
+    fn start_if_absent(&self) -> ClientResult<Option<Instant>> {
         let _guard = self.launch_lock.lock()?;
         let spawn_wait = self.spawn_wait();
-        if self.channel_state(|state| state.spawned_at.is_some_and(|at| at.elapsed() < spawn_wait))
-        {
-            return Ok(true);
+        let underway =
+            self.channel_state(|state| state.spawned_at.filter(|at| at.elapsed() < spawn_wait));
+        if underway.is_some() {
+            return Ok(underway);
         }
         // Re-checked under the lock: another caller may have started one, and
         // spawning beside a live server only fails with "already running".
         if self.running_server_pid().is_some() || ipc::connect(&self.socket_path()).is_ok() {
-            return Ok(false);
+            return Ok(None);
         }
-        self.start_server("no server is running for this channel")?;
-        Ok(true)
+        self.start_server("no server is running for this channel")
+            .map(Some)
     }
 
     /// Spawns a server and records it, so concurrent callers wait for it.
-    fn start_server(&self, reason: &str) -> ClientResult<()> {
+    ///
+    /// Returns when it was spawned.
+    fn start_server(&self, reason: &str) -> ClientResult<Instant> {
         self.log_event(&format!("starting pragma-server: {reason}"));
         self.host.spawn(self)?;
-        self.channel_state(|state| state.spawned_at = Some(Instant::now()));
-        Ok(())
+        let spawned_at = Instant::now();
+        self.channel_state(|state| state.spawned_at = Some(spawned_at));
+        Ok(spawned_at)
     }
 
     /// Kills the managed server and starts a new one, at the user's request.
@@ -1205,6 +1220,31 @@ mod tests {
         );
         assert_eq!(fixture.host.spawns(), 0);
         assert_eq!(fixture.host.kills(), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn a_server_that_never_listens_ends_the_call() {
+        // Every spawn "starts" a server that dies before binding its socket.
+        let timing = Timing {
+            unresponsive_wait: Duration::from_millis(300),
+            spawn_wait: Duration::from_millis(200),
+            debug_spawn_wait: Duration::from_millis(200),
+            ..fast()
+        };
+        let fixture = Fixture::new(FakeHost::default(), timing);
+        let client = fixture.client.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = sender.send(client.connect_with_spawn().map(drop));
+        });
+
+        let result = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the call ends instead of re-spawning forever");
+
+        assert!(result.is_err(), "nothing ever listened");
+        let spawns = fixture.host.spawns();
+        assert!((1..=3).contains(&spawns), "spawned {spawns} times");
     }
 
     #[test]
