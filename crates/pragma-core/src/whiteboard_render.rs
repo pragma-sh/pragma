@@ -473,7 +473,7 @@ pub(crate) mod tests {
             "render" => super::run_helper(dark),
             "abort" => std::process::abort(),
             "hang" => {
-                std::thread::sleep(Duration::from_secs(120));
+                std::thread::sleep(Duration::from_mins(2));
                 0
             }
             "fail" => {

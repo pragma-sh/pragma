@@ -368,7 +368,10 @@ pub fn find_by_environment(name: &str, identity: &[(&str, &std::ffi::OsStr)]) ->
         .processes()
         .iter()
         .filter(|(_, process)| {
-            process_entry_name(process).contains(name)
+            // On Linux sysinfo lists every thread as its own entry carrying
+            // the process's environment; only the process itself is a launch.
+            process.thread_kind().is_none()
+                && process_entry_name(process).contains(name)
                 && identity
                     .iter()
                     .all(|(key, value)| environment_has(process.environ(), key, value))

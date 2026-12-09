@@ -120,7 +120,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{load, snapshot_path, write, Snapshot};
+    use super::{load, write, Snapshot};
     use crate::plugins_host::WatcherSpec;
 
     fn watcher(agent_id: &str) -> WatcherSpec {
@@ -163,6 +163,8 @@ mod tests {
     #[test]
     fn is_owner_only_because_watcher_configs_may_hold_secrets() {
         use std::os::unix::fs::PermissionsExt;
+
+        use super::snapshot_path;
 
         let dir = tempfile::tempdir().expect("tempdir");
         write(dir.path(), b"{}").expect("write snapshot");
