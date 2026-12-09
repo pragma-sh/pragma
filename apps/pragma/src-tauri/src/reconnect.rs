@@ -203,7 +203,7 @@ mod tests {
     #[test]
     fn a_session_that_drops_at_once_keeps_backing_off() {
         let policy = ReconnectPolicy {
-            stable_after: Duration::from_secs(60),
+            stable_after: Duration::from_mins(1),
             ..POLICY
         };
         let mut delays = Vec::new();

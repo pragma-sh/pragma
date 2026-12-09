@@ -103,7 +103,7 @@ mod tests {
     fn backoff() -> Backoff {
         Backoff::new(
             Duration::from_secs(1),
-            Duration::from_secs(60),
+            Duration::from_mins(1),
             Duration::from_secs(30),
         )
     }
@@ -114,7 +114,7 @@ mod tests {
         assert_eq!(backoff.delay_for(1, 0.5), Duration::from_secs(1));
         assert_eq!(backoff.delay_for(3, 0.5), Duration::from_secs(4));
         assert_eq!(backoff.delay_for(1, 0.0), Duration::from_millis(750));
-        assert_eq!(backoff.delay_for(30, 0.999), Duration::from_secs(60));
+        assert_eq!(backoff.delay_for(30, 0.999), Duration::from_mins(1));
     }
 
     #[test]
@@ -130,7 +130,7 @@ mod tests {
     fn a_stable_session_resets_the_streak() {
         let mut backoff = Backoff::new(
             Duration::from_secs(1),
-            Duration::from_secs(60),
+            Duration::from_mins(1),
             Duration::ZERO,
         );
         backoff.next_delay(Instant::now());
