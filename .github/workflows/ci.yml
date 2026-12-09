@@ -37,9 +37,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      # setup-bun's cache key ignores the architecture, so an arm64 runner
+      # restores the x64 Windows entry and then finds no bun.exe. The
+      # download takes about a second; skip the cache.
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
+          no-cache: true
       - uses: Swatinem/rust-cache@v2
       - run: bun install --frozen-lockfile
       - name: Stage daemon sidecar
@@ -109,9 +113,13 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+      # setup-bun's cache key ignores the architecture, so an arm64 runner
+      # restores the x64 Windows entry and then finds no bun.exe. The
+      # download takes about a second; skip the cache.
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
+          no-cache: true
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
