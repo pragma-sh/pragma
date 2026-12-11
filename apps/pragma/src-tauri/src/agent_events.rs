@@ -1,6 +1,3 @@
-use std::thread;
-use std::time::Duration;
-
 use pragma_client::request_subscribe_agents;
 use pragma_protocol::{
     read_frame, write_json_frame, AgentReportPayload, EventFrame, Frame, ServerFrame,
@@ -8,6 +5,7 @@ use pragma_protocol::{
 use tauri::{AppHandle, Emitter};
 
 use crate::pty::PtyClient;
+use crate::reconnect::{self, Link};
 
 const AGENT_REPORT_EVENT: &str = "pragma:agent-report";
 const AGENT_MESSAGE_EVENT: &str = "pragma:agent-message";
@@ -15,15 +13,12 @@ const AGENT_STATUS_RESET_EVENT: &str = "pragma:agent-status-reset";
 
 /// Starts a long-lived agent event subscription for one connected host client.
 pub fn start_for(app: AppHandle, client: PtyClient) {
-    thread::spawn(move || loop {
-        if let Err(error) = subscribe_once(&app, &client) {
-            log::warn!("agent event bridge disconnected: {error}");
-            thread::sleep(Duration::from_millis(500));
-        }
+    reconnect::spawn_supervised("agent event bridge", move |link| {
+        subscribe_once(&app, &client, link)
     });
 }
 
-fn subscribe_once(app: &AppHandle, pty: &PtyClient) -> Result<(), String> {
+fn subscribe_once(app: &AppHandle, pty: &PtyClient, link: &mut Link) -> Result<(), String> {
     let mut stream = pty
         .connect_with_spawn()
         .map_err(|error| error.to_string())?;
@@ -43,6 +38,7 @@ fn subscribe_once(app: &AppHandle, pty: &PtyClient) -> Result<(), String> {
                     stream
                         .set_read_timeout(None)
                         .map_err(|error| error.to_string())?;
+                    link.connected();
                     let _ = app.emit(AGENT_STATUS_RESET_EVENT, ());
                 }
                 Ok(ServerFrame::Event(EventFrame::Agent {

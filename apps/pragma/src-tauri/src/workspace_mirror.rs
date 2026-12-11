@@ -28,6 +28,7 @@ use crate::db::Db;
 use crate::error::AppResult;
 use crate::git::host_rpc;
 use crate::hosts::Hosts;
+use crate::reconnect::{retry_delay, ReconnectPolicy};
 
 /// Coalesce window: while mutations keep arriving, the publisher waits this
 /// long after the latest one before sending a snapshot. Keeps a burst of
@@ -41,8 +42,14 @@ const DEBOUNCE_IDLE: Duration = Duration::from_millis(250);
 /// an empty workspace until the next local mutation.
 const PUBLISH_RETRIES: usize = 5;
 
-/// Delay between publish retries.
-const PUBLISH_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// Backoff between publish retries: about 1, 2, 4, 8, then 16 s (jittered),
+/// so a publish outlasts a server restart without hammering a socket that is
+/// not accepting yet.
+const PUBLISH_RETRY: ReconnectPolicy = ReconnectPolicy {
+    initial: Duration::from_secs(1),
+    max: Duration::from_secs(16),
+    stable_after: Duration::ZERO,
+};
 
 /// Managed state: a cheap handle that triggers a debounced workspace publish.
 /// Cheap to clone (the channel is shared); only one worker thread runs.
@@ -83,11 +90,20 @@ fn worker(rx: Receiver<()>, app: AppHandle) {
             match publish_now(&app) {
                 Ok(()) => break,
                 Err(error) if attempt < PUBLISH_RETRIES => {
-                    eprintln!("workspace publish failed (attempt {attempt}): {error}");
-                    thread::sleep(PUBLISH_RETRY_DELAY);
+                    let delay = retry_delay(
+                        PUBLISH_RETRY,
+                        u32::try_from(attempt + 1).unwrap_or(u32::MAX),
+                        rand::random::<f64>(),
+                    );
+                    if attempt == 0 {
+                        log::warn!("workspace publish failed: {error}; retrying in {delay:?}");
+                    } else {
+                        log::debug!("workspace publish failed (attempt {attempt}): {error}");
+                    }
+                    thread::sleep(delay);
                 }
                 Err(error) => {
-                    eprintln!("workspace publish failed, giving up until next trigger: {error}");
+                    log::warn!("workspace publish failed, giving up until next trigger: {error}");
                 }
             }
         }

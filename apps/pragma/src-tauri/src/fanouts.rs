@@ -5,9 +5,6 @@
 //! controller and a subscriber; a fanout runs identically with the app closed,
 //! and duplicating any step of it on this side is how the two would drift.
 
-use std::thread;
-use std::time::Duration;
-
 use pragma_client::request_subscribe;
 use pragma_constants::{ProtocolEventKind, ProtocolRpcMethod, Tab};
 use pragma_protocol::{read_frame, write_json_frame, EventFrame, Frame, ServerFrame};
@@ -108,15 +105,16 @@ pub fn pick_fanout_member(
 /// Starts a long-lived fanout subscription for one connected host client,
 /// mirroring the agent-event bridge.
 pub fn start_for(app: AppHandle, client: PtyClient) {
-    thread::spawn(move || loop {
-        if let Err(error) = subscribe_once(&app, &client) {
-            log::warn!("fanout event bridge disconnected: {error}");
-            thread::sleep(Duration::from_millis(500));
-        }
+    crate::reconnect::spawn_supervised("fanout event bridge", move |link| {
+        subscribe_once(&app, &client, link)
     });
 }
 
-fn subscribe_once(app: &AppHandle, pty: &PtyClient) -> Result<(), String> {
+fn subscribe_once(
+    app: &AppHandle,
+    pty: &PtyClient,
+    link: &mut crate::reconnect::Link,
+) -> Result<(), String> {
     let mut stream = pty
         .connect_with_spawn()
         .map_err(|error| error.to_string())?;
@@ -139,6 +137,7 @@ fn subscribe_once(app: &AppHandle, pty: &PtyClient) -> Result<(), String> {
                 stream
                     .set_read_timeout(None)
                     .map_err(|error| error.to_string())?;
+                link.connected();
             }
             Ok(ServerFrame::Event(
                 EventFrame::Snapshot { payload, .. } | EventFrame::Delta { payload, .. },

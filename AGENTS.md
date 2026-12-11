@@ -331,6 +331,8 @@ than no guide.
 - Worktree-scoped whiteboards live on the host: SQLite CRUD/search and native PNG rendering
   in `crates/pragma-core/src/whiteboards.rs`, with `whiteboards` RPC callers in CLI, SDK,
   desktop, and scratchpad bridge. Scene JSON stays lossless; edits use optimistic versions.
+  PNG rendering (V8) runs in a one-shot `pragma-server --render-whiteboard` child
+  (`whiteboard_render.rs`), never inside a long-lived process: a V8 abort kills its process.
 - A reusable UI primitive → `apps/pragma/src/components/ui/` (prefer `shadcn add`).
 - Anything that calls the Rust backend → `apps/pragma/src/lib/tauri.ts` (never call
   `invoke()` directly from components).
@@ -841,21 +843,23 @@ becomes a real support burden, the place to fix it is a probe in `pragma-platfor
 **Never add a `#[cfg(unix)]` block with a silently-empty `#[cfg(not(unix))]` twin.** That
 pattern is how a security guarantee quietly disappears — it is exactly what let the
 GitHub token be written world-readable on Windows. Platform differences belong in
-`crates/pragma-platform`, which owns ten seams and has a real implementation for each
+`crates/pragma-platform`, which owns twelve seams and has a real implementation for each
 on every target:
 
-| Seam      | What it owns                                                                       |
-| --------- | ---------------------------------------------------------------------------------- |
-| `ipc`     | The local socket: `AF_UNIX` everywhere, `uds_windows` on Windows                   |
-| `path`    | Canonical paths external programs accept (no Windows `\\?\` verbatim prefix)       |
-| `perms`   | Owner-only files/dirs: `0600`/`0700` on Unix, an `icacls` ACL on Windows           |
-| `process` | Kill, kill-tree, liveness, the process table, and windowless child spawning        |
-| `shell`   | Which shell a PTY launches, and its interactive arguments                          |
-| `wsl`     | Enumerating installed WSL distributions (empty, never an error, off Windows)       |
-| `power`   | Holding the system awake (a helper child that dies with its owner)                 |
-| `install` | Replacing the installed app with a verified update and relaunching it              |
-| `disk`    | Bytes a file occupies on disk and hard-link identity (storage accounting)          |
-| `dock`    | The dock / taskbar icon menu: macOS dock menu, Windows jump list, Linux `.desktop` |
+| Seam          | What it owns                                                                       |
+| ------------- | ---------------------------------------------------------------------------------- |
+| `ipc`         | The local socket: `AF_UNIX` everywhere, `uds_windows` on Windows                   |
+| `path`        | Canonical paths external programs accept (no Windows `\\?\` verbatim prefix)       |
+| `perms`       | Owner-only files/dirs: `0600`/`0700` on Unix, an `icacls` ACL on Windows           |
+| `process`     | Kill, kill-tree, liveness, the process table, and windowless child spawning        |
+| `shell`       | Which shell a PTY launches, and its interactive arguments                          |
+| `wsl`         | Enumerating installed WSL distributions (empty, never an error, off Windows)       |
+| `power`       | Holding the system awake (a helper child that dies with its owner)                 |
+| `install`     | Replacing the installed app with a verified update and relaunching it              |
+| `disk`        | Bytes a file occupies on disk and hard-link identity (storage accounting)          |
+| `dock`        | The dock / taskbar icon menu: macOS dock menu, Windows jump list, Linux `.desktop` |
+| `descriptors` | Open-descriptor count for `EMFILE` diagnostics (`None` on Windows)                 |
+| `signals`     | Logging a `SIGTERM`/`SIGINT`/`SIGHUP` (Windows: Ctrl-C) before exiting             |
 
 **`unsafe` is denied workspace-wide, with exactly two documented exceptions:** the `dock`
 seam, which has no safe binding (an Objective-C method added to tao's app delegate on

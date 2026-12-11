@@ -9,8 +9,6 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::thread;
-use std::time::Duration;
 
 use pragma_constants::{
     BoardDraftCreatePayload, ControlMethod, DiffSide, ProtocolRpcMethod, Tab, TabKind, Worktree,
@@ -36,7 +34,6 @@ use crate::hosts::{Hosts, LOCAL_HOST};
 use crate::pty::PtyClient;
 use crate::{browser, scripts, worktrees};
 
-const CONTROL_RECONNECT_MS: u64 = 500;
 const DEFAULT_COLS: u16 = 120;
 const DEFAULT_ROWS: u16 = 40;
 const WORKTREE_CHANGED_EVENT: &str = "worktreeChanged";
@@ -143,15 +140,17 @@ struct WorkspaceChangedEvent {
 
 /// Starts the controller bridge.
 pub fn start(app: AppHandle, pty: PtyClient, source_host_id: String) {
-    thread::spawn(move || loop {
-        if let Err(error) = register_once(&app, &pty, &source_host_id) {
-            log::warn!("control bridge disconnected: {error}");
-            thread::sleep(Duration::from_millis(CONTROL_RECONNECT_MS));
-        }
+    crate::reconnect::spawn_supervised("control bridge", move |link| {
+        register_once(&app, &pty, &source_host_id, link).map_err(|error| error.to_string())
     });
 }
 
-fn register_once(app: &AppHandle, pty: &PtyClient, source_host_id: &str) -> AppResult<()> {
+fn register_once(
+    app: &AppHandle,
+    pty: &PtyClient,
+    source_host_id: &str,
+    link: &mut crate::reconnect::Link,
+) -> AppResult<()> {
     let mut stream = pty.connect_with_spawn()?;
     let request = RequestFrame {
         request_id: format!("controller-{}", std::process::id()),
@@ -182,6 +181,7 @@ fn register_once(app: &AppHandle, pty: &PtyClient, source_host_id: &str) -> AppR
                     ));
                 }
                 stream.set_read_timeout(None)?;
+                link.connected();
                 // The server may have restarted while the app was running (its
                 // workspace cache is in memory only). Republish the current
                 // snapshot so remote subscribers like a paired phone see

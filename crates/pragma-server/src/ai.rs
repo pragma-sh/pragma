@@ -17,14 +17,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
 
 use pragma_core::ai::{CommitPlan, PullRequestContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
 
-use crate::sidecar::run_oneshot;
+use crate::sidecar::supervise::{lock, spawn_thread};
+use crate::sidecar::{run_oneshot, run_oneshot_within};
 
 /// Jobs are kept beside the socket so a restart can tell the user what was
 /// interrupted rather than losing the record of commits that were made.
@@ -34,6 +34,8 @@ const SIDECAR_DEV_ENTRY: &str = "packages/ai-helpers/src/cli.ts";
 /// How many finished jobs to remember, so a client that reconnects can still
 /// read the result of the run it started.
 const JOB_HISTORY_LIMIT: usize = 32;
+/// A status probe only reads local credentials; anything slower is wedged.
+const STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Debug, Error)]
 pub enum AiError {
@@ -41,6 +43,7 @@ pub enum AiError {
     InvalidRequest(String),
     #[error("ai operation failed: {0}")]
     Operation(String),
+    /// Still raised by callers outside this module (the registry's git locks).
     #[error("lock poisoned")]
     LockPoisoned,
 }
@@ -144,7 +147,14 @@ impl AiHost {
 
     /// Whether the AI sidecar is usable and signed in.
     pub fn status() -> Value {
-        match run_oneshot(SIDECAR_NAME, SIDECAR_DEV_ENTRY, &["status"], &[], None) {
+        match run_oneshot_within(
+            SIDECAR_NAME,
+            SIDECAR_DEV_ENTRY,
+            &["status"],
+            &[],
+            None,
+            STATUS_TIMEOUT,
+        ) {
             Ok(value) => json!({
                 "available": value.get("available").and_then(Value::as_bool).unwrap_or(false),
                 // The sidecar reports the provider ids it holds credentials
@@ -217,7 +227,7 @@ impl AiHost {
         self: &Arc<Self>,
         request: CommitAndDraftRequest,
     ) -> Result<AiJob, AiError> {
-        if let Some(existing) = self.job_for_request(&request.request_id)? {
+        if let Some(existing) = self.job_for_request(&request.request_id) {
             return Ok(existing);
         }
         let job = AiJob {
@@ -230,27 +240,37 @@ impl AiHost {
             body: None,
             error: None,
         };
-        self.insert(job.clone())?;
+        self.insert(job.clone());
         let cancel = Arc::new(AtomicBool::new(false));
-        self.cancels
-            .lock()
-            .map_err(|_| AiError::LockPoisoned)?
-            .insert(job.job_id.clone(), Arc::clone(&cancel));
+        lock(&self.cancels).insert(job.job_id.clone(), Arc::clone(&cancel));
         let host = Arc::clone(self);
         let job_id = job.job_id.clone();
-        thread::spawn(move || {
+        let spawned = spawn_thread("ai-commit-and-draft", move || {
             let outcome = host.run_commit_and_draft(&job_id, &request, &cancel);
             host.finish(&job_id, outcome);
         });
+        if let Err(error) = spawned {
+            // Out of threads: fail the job rather than leave it "planning" forever.
+            self.finish(
+                &job.job_id,
+                Err(AiError::Operation(format!(
+                    "could not start the run: {error}"
+                ))),
+            );
+            return self
+                .job(&job.job_id)?
+                .ok_or_else(|| AiError::Operation("job vanished".to_string()));
+        }
         Ok(job)
     }
 
     /// The job with this id.
+    // `Result` kept although reading the record cannot fail any more (poisoned
+    // locks are recovered): the registry's RPC dispatch treats every AI call as
+    // fallible, and the signature should not churn that shared file.
+    #[allow(clippy::unnecessary_wraps)]
     pub fn job(&self, job_id: &str) -> Result<Option<AiJob>, AiError> {
-        Ok(self
-            .jobs
-            .lock()
-            .map_err(|_| AiError::LockPoisoned)?
+        Ok(lock(&self.jobs)
             .iter()
             .find(|job| job.job_id == job_id)
             .cloned())
@@ -260,13 +280,10 @@ impl AiHost {
     ///
     /// This does not undo commits, and says so: what has been committed stays
     /// committed, because rewriting history to "cancel" would destroy work.
+    // `Result` kept for the registry's RPC dispatch; see `job`.
+    #[allow(clippy::unnecessary_wraps)]
     pub fn cancel(&self, job_id: &str) -> Result<(), AiError> {
-        if let Some(cancel) = self
-            .cancels
-            .lock()
-            .map_err(|_| AiError::LockPoisoned)?
-            .get(job_id)
-        {
+        if let Some(cancel) = lock(&self.cancels).get(job_id) {
             cancel.store(true, Ordering::Release);
         }
         Ok(())
@@ -281,10 +298,9 @@ impl AiHost {
     ) -> Result<(Option<String>, Option<String>), AiError> {
         // The project lock is shared with the desktop's own AI commit path, so
         // two entry points cannot stage against each other's index.
-        let _guard = request
-            .project_lock
-            .lock()
-            .map_err(|_| AiError::LockPoisoned)?;
+        // A panic in another holder leaves nothing half-written behind this
+        // lock (it guards `()`), so a poisoned lock is still a usable one.
+        let _guard = lock(&request.project_lock);
         let root = request.root.as_path();
         let cwd = root.to_string_lossy().into_owned();
 
@@ -321,12 +337,12 @@ impl AiHost {
             ));
         }
 
-        self.set_stage(job_id, AiJobStage::Committing)?;
+        self.set_stage(job_id, AiJobStage::Committing);
         let made = pragma_core::ai::apply_commit_plan(root, &commits)
             .map_err(|error| AiError::Operation(error.to_string()))?;
-        self.set_commit_count(job_id, made)?;
+        self.set_commit_count(job_id, made);
 
-        self.set_stage(job_id, AiJobStage::Drafting)?;
+        self.set_stage(job_id, AiJobStage::Drafting);
         let draft = Self::draft_pull_request(&cwd, root, request)?;
         Ok(draft)
     }
@@ -368,11 +384,8 @@ impl AiHost {
     }
 
     fn finish(&self, job_id: &str, outcome: Result<(Option<String>, Option<String>), AiError>) {
-        let _ = self
-            .cancels
-            .lock()
-            .map(|mut cancels| cancels.remove(job_id));
-        let _ = self.update(job_id, |job| match outcome {
+        lock(&self.cancels).remove(job_id);
+        self.update(job_id, |job| match outcome {
             Ok((title, body)) => {
                 job.stage = AiJobStage::Ready;
                 job.title = title;
@@ -392,29 +405,28 @@ impl AiHost {
         });
     }
 
-    fn set_stage(&self, job_id: &str, stage: AiJobStage) -> Result<(), AiError> {
-        self.update(job_id, |job| job.stage = stage)
+    fn set_stage(&self, job_id: &str, stage: AiJobStage) {
+        self.update(job_id, |job| job.stage = stage);
     }
 
-    fn set_commit_count(&self, job_id: &str, count: usize) -> Result<(), AiError> {
-        self.update(job_id, |job| job.commit_count = count)
+    fn set_commit_count(&self, job_id: &str, count: usize) {
+        self.update(job_id, |job| job.commit_count = count);
     }
 
-    fn update(&self, job_id: &str, mutate: impl FnOnce(&mut AiJob)) -> Result<(), AiError> {
+    fn update(&self, job_id: &str, mutate: impl FnOnce(&mut AiJob)) {
         {
-            let mut jobs = self.jobs.lock().map_err(|_| AiError::LockPoisoned)?;
+            let mut jobs = lock(&self.jobs);
             let Some(job) = jobs.iter_mut().find(|job| job.job_id == job_id) else {
-                return Ok(());
+                return;
             };
             mutate(job);
         }
         self.persist();
-        Ok(())
     }
 
-    fn insert(&self, job: AiJob) -> Result<(), AiError> {
+    fn insert(&self, job: AiJob) {
         {
-            let mut jobs = self.jobs.lock().map_err(|_| AiError::LockPoisoned)?;
+            let mut jobs = lock(&self.jobs);
             jobs.push(job);
             let overflow = jobs.len().saturating_sub(JOB_HISTORY_LIMIT);
             if overflow > 0 {
@@ -431,26 +443,19 @@ impl AiHost {
             }
         }
         self.persist();
-        Ok(())
     }
 
-    fn job_for_request(&self, request_id: &str) -> Result<Option<AiJob>, AiError> {
-        Ok(self
-            .jobs
-            .lock()
-            .map_err(|_| AiError::LockPoisoned)?
+    fn job_for_request(&self, request_id: &str) -> Option<AiJob> {
+        lock(&self.jobs)
             .iter()
             .find(|job| job.request_id == request_id)
-            .cloned())
+            .cloned()
     }
 
     /// Writes the job record. Best-effort: a failed write costs the "what was
     /// interrupted" report after a restart, not the commits themselves.
     fn persist(&self) {
-        let Ok(jobs) = self.jobs.lock() else {
-            return;
-        };
-        let Ok(contents) = serde_json::to_string(&*jobs) else {
+        let Ok(contents) = serde_json::to_string(&*lock(&self.jobs)) else {
             return;
         };
         if let Err(error) = std::fs::write(&self.jobs_path, contents) {

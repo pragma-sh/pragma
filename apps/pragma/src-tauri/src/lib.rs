@@ -20,6 +20,7 @@ mod editors;
 mod error;
 mod fanouts;
 mod fs;
+mod gateway_process;
 mod git;
 mod github;
 mod hosts;
@@ -36,6 +37,7 @@ mod ci_watches;
 mod mini_window;
 mod projects;
 mod pty;
+mod reconnect;
 mod scratchpads;
 mod script_migration;
 mod scripts;
@@ -650,7 +652,8 @@ fn read_plugin_bundle(main_path: String) -> AppResult<String> {
 async fn gateway_connection_info(
     pty: tauri::State<'_, PtyClient>,
 ) -> AppResult<pty::GatewayConnectionInfo> {
-    pty.gateway_connection_info()
+    let client = pty.inner().clone();
+    run_blocking(move || client.gateway_connection_info()).await
 }
 
 /// Regenerates the gateway bearer token (kills, deletes the token file, and
@@ -660,7 +663,8 @@ async fn gateway_connection_info(
 async fn regenerate_gateway_token(
     pty: tauri::State<'_, PtyClient>,
 ) -> AppResult<pty::GatewayConnectionInfo> {
-    pty.regenerate_gateway_token()
+    let client = pty.inner().clone();
+    run_blocking(move || client.regenerate_gateway_token()).await
 }
 
 /// Lists mobile installations that have authenticated with the local gateway.
@@ -673,11 +677,15 @@ async fn gateway_devices(pty: tauri::State<'_, PtyClient>) -> AppResult<Vec<pty:
 /// current tunnel status. Poll `tunnel_status` until it becomes `active`.
 #[tauri::command]
 async fn tunnel_start(pty: tauri::State<'_, PtyClient>) -> AppResult<serde_json::Value> {
-    pty.gateway_connection_info()?;
-    pty.rpc(
-        pragma_constants::ProtocolRpcMethod::Tunnel,
-        serde_json::json!({ "action": "start" }),
-    )
+    let client = pty.inner().clone();
+    run_blocking(move || {
+        client.gateway_connection_info()?;
+        client.rpc(
+            pragma_constants::ProtocolRpcMethod::Tunnel,
+            serde_json::json!({ "action": "start" }),
+        )
+    })
+    .await
 }
 
 /// Stops the remote-access tunnel (kills the child); paired devices disconnect.
@@ -979,6 +987,15 @@ fn stop_watching_worktree_files(
 }
 
 async fn run_pty_task(task: impl FnOnce() -> AppResult<()> + Send + 'static) -> AppResult<()> {
+    run_blocking(task).await
+}
+
+/// Runs blocking host work (socket I/O, a gateway start that waits for
+/// readiness) on the blocking pool, so a server outage never parks an async
+/// runtime worker for seconds.
+async fn run_blocking<T: Send + 'static>(
+    task: impl FnOnce() -> AppResult<T> + Send + 'static,
+) -> AppResult<T> {
     tauri::async_runtime::spawn_blocking(task)
         .await
         .map_err(|error| AppError::Daemon(format!("pty task failed: {error}")))?

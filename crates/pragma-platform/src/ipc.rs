@@ -136,9 +136,28 @@ pub fn bind(path: &Path) -> io::Result<LocalListener> {
 }
 
 /// Connects to a server listening at `path`.
+///
+/// A path with no entry behind it fails with [`io::ErrorKind::NotFound`] on
+/// every platform. Unix reports `ENOENT` itself, but Windows' `AF_UNIX` answers
+/// a missing path with `WSAECONNREFUSED` (10061) — the same error as a stale
+/// socket file nobody serves — so callers that tell "the path is gone" from
+/// "nothing is listening" would silently take the wrong branch there.
 pub fn connect(path: &Path) -> io::Result<LocalStream> {
     check_socket_path(path)?;
-    LocalStream::connect(path)
+    LocalStream::connect(path).map_err(|error| missing_path_error(path, error))
+}
+
+/// Reports a refused connection to an absent path as `NotFound`.
+fn missing_path_error(path: &Path, error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::ConnectionRefused
+        && matches!(socket_entry_exists(path), Ok(false))
+    {
+        return io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no socket at {}: {error}", path.display()),
+        );
+    }
+    error
 }
 
 /// Sets a read deadline without hiding buffered replies on a disconnected macOS socket.
@@ -320,6 +339,15 @@ mod tests {
     use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
     use std::time::Duration;
+
+    /// A missing socket path is `NotFound` everywhere, never Windows'
+    /// `ConnectionRefused`, so callers can tell it from a dead listener.
+    #[test]
+    fn connecting_to_a_missing_path_is_not_found() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let error = connect(&dir.path().join("missing.sock")).expect_err("nothing is there");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
 
     #[test]
     fn timeout_changes_preserve_a_closed_peers_buffered_reply() {

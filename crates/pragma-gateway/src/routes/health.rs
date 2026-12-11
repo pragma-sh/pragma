@@ -12,6 +12,10 @@ struct HealthBody {
     protocol_version: String,
     gateway_version: &'static str,
     api_version: String,
+    /// Identifies this gateway process, so a successor can confirm the pid in
+    /// `gateway.json` still belongs to the process on this port before
+    /// killing it. Random and per-process; not a credential.
+    instance_id: String,
 }
 
 // Every field of this body is a version — that is the whole route. The names
@@ -39,6 +43,7 @@ pub fn health(state: &AppState) -> GatewayResult<tiny_http::Response<std::io::Cu
             protocol_version: state.client.protocol_version().to_string(),
             gateway_version: state.gateway_version,
             api_version: CONSTANTS.gateway.api_version.clone(),
+            instance_id: state.instance_id.clone(),
         },
     )
 }

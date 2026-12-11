@@ -626,7 +626,13 @@ holds a `pragma_platform::power::SleepInhibitor` while the tunnel runs and the s
 on, and `tunnel_sync_keep_awake` makes it re-read the setting without a restart. Encode/validate helpers live in
 `src/lib/pairing.ts`. The tunnel deliberately survives leaving Settings.
 "Regenerate token" calls `regenerate_gateway_token` (kills gateway, deletes the
-`gateway-token` file, respawns) — paired devices must reconnect. Settings also reads
+`gateway-token` file, respawns) — paired devices must reconnect. The gateway's lifecycle is
+`src-tauri/src/gateway_process.rs` (`GatewaySupervisor`): one start at a time, a watcher
+thread that restarts a dead gateway with backoff (1s→5min, reset after a minute up), a
+fast error while starting or backing off so no command blocks on it, `gateway.log`
+rotated to `.log.1` past 10 MiB, and a kill only after `/v1/health` reports the
+discovery file's `instanceId` and the pid is a `pragma-gateway`. The gateway commands run
+on `spawn_blocking` (`run_blocking` in `lib.rs`). Settings also reads
 `gateway-devices.json`, which the gateway updates from authenticated mobile identity
 headers, and exposes supported global/project `.pragma/config.json` values through forms.
 
@@ -1241,6 +1247,24 @@ then waits for its current xterm write callback before reset/replay; if that cal
 drain within the bounded timeout, the widget is recreated instead. Every normal parser write has
 the same watchdog, so a lost xterm callback cannot permanently stall scrolling and echo. Never reset an xterm with
 an outstanding write callback or let a late callback mutate replacement state.
+
+**Start recovery** (`src/lib/terminal-start-recovery.ts`). A failed attach/spawn/restore is
+classified: transport failures (`io error`, unreachable server, `rpc error Internal` — e.g.
+the plugin catalog timing out during an agent-tab restore) are transient and retried with
+jittered exponential backoff (500ms→10s, 8 attempts), shown as one in-place
+`[pragma: … retrying in Ns]` line; a reattach keeps its output cursor across retries.
+Anything else, or an exhausted budget, writes `[failed to start terminal: …]` plus
+`[pragma: press Enter to retry]` and swallows other input until Enter. A stream that drops
+twice within 5s of connecting reconnects on backoff, never in a hot loop. Plain shells
+never touch the plugin catalog; only agent launch/restore does, and a failed
+`registerRoots` during prepare is a warning, not a launch failure.
+
+**Host subscriptions** (`src-tauri/src/reconnect.rs`). Every long-lived desktop bridge
+(agent events, fanouts, automations, controller, computer activity) runs under
+`spawn_supervised`: exponential backoff with jitter (500ms→30s), reset only after a session
+stayed up 10s, warnings only on the first failure / a changed error / the recovery. Call
+`link.connected()` after `set_read_timeout(None)` once the subscribe handshake succeeds. Do
+not add a bridge with its own fixed-interval retry loop — each retry may spawn a server.
 
 Ordinary React unmount calls generation-tokenized `TerminalManager.park`: it marks the view
 invisible but preserves the xterm instance, warm WebGL renderer, parser state, output stream, and

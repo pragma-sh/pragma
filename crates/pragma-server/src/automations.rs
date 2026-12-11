@@ -6,12 +6,13 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use sha2::{Digest, Sha256};
 
-use crate::sidecar::{sidecar_executable, workspace_root};
+use crate::sidecar::supervise::{lock, spawn_thread, Backoff, LogGate};
+use crate::sidecar::{executable_name, sidecar_executable, workspace_root};
 use pragma_constants::{
     AutomationInfo, AutomationRootRegistration, AutomationScope, AutomationStatus,
     AutomationTriggerKind, AutomationTrust, FileContents, ProtocolEventKind,
@@ -23,6 +24,15 @@ use thiserror::Error;
 
 const SCAN_INTERVAL: Duration = Duration::from_secs(5);
 const CRON_INTERVAL: Duration = Duration::from_secs(20);
+/// A sidecar that ran at least this long before exiting was healthy, so its
+/// exit resets the respawn backoff instead of growing it.
+const HEALTHY_UPTIME: Duration = Duration::from_secs(30);
+/// First respawn delay after the sidecar failed, doubled per failure.
+const RESPAWN_BASE: Duration = Duration::from_secs(2);
+/// Respawn delay cap, and how often a missing sidecar binary is re-checked.
+const RESPAWN_MAX: Duration = Duration::from_mins(5);
+/// How often an unchanged failure is logged again while it persists.
+const LOG_REPEAT_EVERY: Duration = Duration::from_hours(1);
 const AUTOMATIONS_DIR: &str = ".pragma/automations";
 const TRUST_FILE: &str = "automations-state.json";
 const SIDECAR_NAME: &str = "pragma-automations";
@@ -41,8 +51,10 @@ pub enum AutomationError {
     Operation(String),
     #[error("automation sidecar disconnected: {0}")]
     SidecarDisconnected(String),
-    #[error("lock poisoned")]
-    LockPoisoned,
+    /// The sidecar cannot be started right now (missing binary, crash loop);
+    /// it is retried with backoff rather than on every request.
+    #[error("automation sidecar unavailable: {0}")]
+    SidecarUnavailable(String),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -165,6 +177,8 @@ pub struct AutomationsRegistry {
     pending_subscribers: Mutex<Vec<Sender<EventFrame>>>,
     changed_subscribers: Mutex<Vec<Sender<EventFrame>>>,
     sidecar: AutomationSidecar,
+    /// De-duplicates the scan and cron loops' failure lines.
+    periodic_log: LogGate,
 }
 
 impl AutomationsRegistry {
@@ -184,6 +198,7 @@ impl AutomationsRegistry {
             pending_subscribers: Mutex::new(Vec::new()),
             changed_subscribers: Mutex::new(Vec::new()),
             sidecar: AutomationSidecar::new(sidecar_tx),
+            periodic_log: LogGate::new(LOG_REPEAT_EVERY),
         });
         Self::start_threads(&registry, sidecar_rx);
         registry
@@ -198,7 +213,7 @@ impl AutomationsRegistry {
                 self.scan_once()?;
                 Ok(json!({ "ok": true }))
             }
-            AutomationRequest::List => Ok(serde_json::to_value(self.list()?)
+            AutomationRequest::List => Ok(serde_json::to_value(self.list())
                 .map_err(|err| AutomationError::Operation(err.to_string()))?),
             AutomationRequest::Approve { id } => {
                 self.set_verdict(&id, TrustVerdict::Approved)?;
@@ -228,12 +243,9 @@ impl AutomationsRegistry {
         &self,
     ) -> Result<(Vec<EventFrame>, Receiver<EventFrame>), AutomationError> {
         let (tx, rx) = mpsc::channel();
-        self.pending_subscribers
-            .lock()
-            .map_err(|_| AutomationError::LockPoisoned)?
-            .push(tx);
+        lock(&self.pending_subscribers).push(tx);
         let pending: Vec<AutomationInfo> = self
-            .list()?
+            .list()
             .into_iter()
             .filter(|automation| matches!(automation.trust, AutomationTrust::Pending))
             .collect();
@@ -251,14 +263,11 @@ impl AutomationsRegistry {
         &self,
     ) -> Result<(Vec<EventFrame>, Receiver<EventFrame>), AutomationError> {
         let (tx, rx) = mpsc::channel();
-        self.changed_subscribers
-            .lock()
-            .map_err(|_| AutomationError::LockPoisoned)?
-            .push(tx);
+        lock(&self.changed_subscribers).push(tx);
         Ok((
             vec![EventFrame::Snapshot {
                 subscription: ProtocolEventKind::AutomationsChanged,
-                payload: serde_json::to_value(self.list()?)
+                payload: serde_json::to_value(self.list())
                     .map_err(|err| AutomationError::Operation(err.to_string()))?,
             }],
             rx,
@@ -267,91 +276,109 @@ impl AutomationsRegistry {
 
     fn start_threads(registry: &Arc<Self>, sidecar_rx: Receiver<SidecarEvent>) {
         let scanner = Arc::clone(registry);
-        thread::spawn(move || loop {
-            if let Err(err) = scanner.scan_once() {
-                eprintln!("automation scan failed: {err}");
-            }
+        let scan = spawn_thread("automations-scan", move || loop {
+            let result = scanner.scan_once();
+            scanner.report_periodic("scan", result);
             thread::sleep(SCAN_INTERVAL);
         });
 
         let cron = Arc::clone(registry);
-        thread::spawn(move || loop {
-            if let Err(err) = cron.tick_cron() {
-                eprintln!("automation cron failed: {err}");
-            }
+        let tick = spawn_thread("automations-cron", move || loop {
+            let result = cron.tick_cron();
+            cron.report_periodic("cron", result);
             thread::sleep(CRON_INTERVAL);
         });
 
         let events = Arc::clone(registry);
-        thread::spawn(move || {
+        let handler = spawn_thread("automations-events", move || {
             for event in sidecar_rx {
                 events.handle_sidecar_event(event);
             }
         });
+        // Out of threads at startup: automations degrade (no scans, cron, or
+        // status updates), the server and its terminals keep running.
+        for (job, started) in [("scan", scan), ("cron", tick), ("events", handler)] {
+            if let Err(error) = started {
+                eprintln!("automation {job} thread could not start: {error}");
+            }
+        }
+    }
+
+    /// Logs a periodic job's failure once per change (and once on recovery)
+    /// instead of every tick. An unavailable sidecar is not logged here at all:
+    /// the sidecar supervisor already reported entering that state.
+    fn report_periodic(&self, job: &str, result: Result<(), AutomationError>) {
+        match result {
+            Ok(()) | Err(AutomationError::SidecarUnavailable(_)) => {
+                self.periodic_log
+                    .recovered(job, &format!("automation {job} recovered"));
+            }
+            Err(error) => self
+                .periodic_log
+                .failure(job, &format!("automation {job} failed: {error}")),
+        }
     }
 
     fn register_roots(
         &self,
         projects: Vec<AutomationRootRegistration>,
     ) -> Result<(), AutomationError> {
-        *self
-            .projects
-            .lock()
-            .map_err(|_| AutomationError::LockPoisoned)? = projects;
+        *lock(&self.projects) = projects;
         self.persist_state()
     }
 
     fn set_verdict(&self, id: &str, verdict: TrustVerdict) -> Result<(), AutomationError> {
-        let runtime = self
-            .automations
-            .lock()
-            .map_err(|_| AutomationError::LockPoisoned)?
+        let runtime = lock(&self.automations)
             .get(id)
             .cloned()
             .ok_or_else(|| AutomationError::NotFound(id.to_string()))?;
-        self.trust
-            .lock()
-            .map_err(|_| AutomationError::LockPoisoned)?
-            .insert(
-                runtime.content_hash.clone(),
-                TrustRecord {
-                    verdict,
-                    content_hash: runtime.content_hash,
-                },
-            );
+        lock(&self.trust).insert(
+            runtime.content_hash.clone(),
+            TrustRecord {
+                verdict,
+                content_hash: runtime.content_hash,
+            },
+        );
         self.persist_state()
     }
 
-    fn list(&self) -> Result<Vec<AutomationInfo>, AutomationError> {
-        let mut automations: Vec<AutomationInfo> = self
-            .automations
-            .lock()
-            .map_err(|_| AutomationError::LockPoisoned)?
+    fn list(&self) -> Vec<AutomationInfo> {
+        let mut automations: Vec<AutomationInfo> = lock(&self.automations)
             .values()
             .map(|runtime| runtime.info.clone())
             .collect();
         automations.sort_by(|left, right| left.name.cmp(&right.name));
-        Ok(automations)
+        automations
     }
 
+    /// Sends one command, (re)starting the sidecar first if it is not running.
+    ///
+    /// A freshly started sidecar knows nothing, so every trusted automation is
+    /// loaded into it before the command; a load is idempotent on the sidecar
+    /// side (it unloads first), so a command that is itself a load is harmless.
     fn send_sidecar(&self, command: &Value) -> Result<(), AutomationError> {
-        match self.sidecar.send(command) {
-            Ok(()) => Ok(()),
-            Err(AutomationError::SidecarDisconnected(error)) => {
-                eprintln!("automation sidecar disconnected; restarting: {error}");
-                self.reload_sidecar()?;
-                self.sidecar.send(command)
+        match self.send_with_reload(command) {
+            Err(AutomationError::SidecarDisconnected(_)) => {
+                // `send` already reset the dead sidecar; one retry starts a
+                // fresh one (subject to the spawn backoff).
+                self.send_with_reload(command)
             }
-            Err(error) => Err(error),
+            result => result,
         }
     }
 
-    fn reload_sidecar(&self) -> Result<(), AutomationError> {
-        self.sidecar.reset()?;
-        let automations: Vec<AutomationRuntime> = self
-            .automations
-            .lock()
-            .map_err(|_| AutomationError::LockPoisoned)?
+    fn send_with_reload(&self, command: &Value) -> Result<(), AutomationError> {
+        if self.sidecar.ensure_running()? {
+            for automation in self.trusted_automations() {
+                self.sidecar
+                    .write(&load_command(&automation.info, &automation.root))?;
+            }
+        }
+        self.sidecar.write(command)
+    }
+
+    fn trusted_automations(&self) -> Vec<AutomationRuntime> {
+        lock(&self.automations)
             .values()
             .filter(|runtime| {
                 matches!(
@@ -360,12 +387,7 @@ impl AutomationsRegistry {
                 )
             })
             .cloned()
-            .collect();
-        for automation in automations {
-            self.sidecar
-                .send(&load_command(&automation.info, &automation.root))?;
-        }
-        Ok(())
+            .collect()
     }
 
     /// Reads the `.ts` source file backing an automation straight from disk, on
@@ -373,10 +395,7 @@ impl AutomationsRegistry {
     /// remote box for SSH-bridged ones). Shared by global and local automations.
     fn read_source(&self, id: &str) -> Result<FileContents, AutomationError> {
         let path_string = {
-            let automations = self
-                .automations
-                .lock()
-                .map_err(|_| AutomationError::LockPoisoned)?;
+            let automations = lock(&self.automations);
             let runtime = automations
                 .get(id)
                 .ok_or_else(|| AutomationError::NotFound(id.to_string()))?;
@@ -418,10 +437,7 @@ impl AutomationsRegistry {
     /// Overwrites the `.ts` source file backing an automation with UTF-8 text.
     fn write_source(&self, id: &str, contents: &str) -> Result<(), AutomationError> {
         let path_string = {
-            let automations = self
-                .automations
-                .lock()
-                .map_err(|_| AutomationError::LockPoisoned)?;
+            let automations = lock(&self.automations);
             let runtime = automations
                 .get(id)
                 .ok_or_else(|| AutomationError::NotFound(id.to_string()))?;
@@ -440,17 +456,10 @@ impl AutomationsRegistry {
         let mut next = HashMap::new();
         let current_ids: HashSet<String> =
             discovered.iter().map(|item| item.info.id.clone()).collect();
-        let previous = self
-            .automations
-            .lock()
-            .map_err(|_| AutomationError::LockPoisoned)?
-            .clone();
+        let previous = lock(&self.automations).clone();
 
         {
-            let mut loaded_hashes = self
-                .loaded_hashes
-                .lock()
-                .map_err(|_| AutomationError::LockPoisoned)?;
+            let mut loaded_hashes = lock(&self.loaded_hashes);
             for item in discovered {
                 let id = item.info.id.clone();
                 let newly_pending = matches!(item.info.trust, AutomationTrust::Pending)
@@ -493,18 +502,22 @@ impl AutomationsRegistry {
             }
         }
 
-        let changed = replace_if_changed(
-            &mut *self
-                .automations
-                .lock()
-                .map_err(|_| AutomationError::LockPoisoned)?,
-            next,
-        );
-        for id in unload_ids {
-            let _ = self.send_sidecar(&json!({ "type": "unload", "id": id }));
+        let changed = replace_if_changed(&mut *lock(&self.automations), next);
+        // A sidecar that is not running has nothing loaded to unload, and
+        // starting one just to tell it so would also reload everything else.
+        if self.sidecar.is_running() {
+            for id in unload_ids {
+                let _ = self.send_sidecar(&json!({ "type": "unload", "id": id }));
+            }
         }
+        let mut load_error = None;
         for item in load_commands {
-            self.load_sidecar(&item)?;
+            if let Err(error) = self.load_sidecar(&item) {
+                // Not loaded after all: forget the hash so the next scan
+                // retries it, instead of believing it is running forever.
+                lock(&self.loaded_hashes).remove(&item.info.id);
+                load_error.get_or_insert(error);
+            }
         }
         for automation in pending_to_emit {
             self.broadcast_pending(&automation);
@@ -513,7 +526,7 @@ impl AutomationsRegistry {
             let _ = self.persist_state();
             self.broadcast_changed();
         }
-        Ok(())
+        load_error.map_or(Ok(()), Err)
     }
 
     fn discover(&self) -> Result<Vec<DiscoveredAutomation>, AutomationError> {
@@ -531,11 +544,7 @@ impl AutomationsRegistry {
                 &mut discovered,
             )?;
         }
-        let projects = self
-            .projects
-            .lock()
-            .map_err(|_| AutomationError::LockPoisoned)?
-            .clone();
+        let projects = lock(&self.projects).clone();
         // Only the project root is scanned. A worktree is a checkout of the same
         // `.pragma/automations` files at a new path, so scanning them made every
         // worktree creation surface a fresh copy of each automation — a new id
@@ -634,9 +643,7 @@ impl AutomationsRegistry {
         if matches!(scope, AutomationScope::Global) {
             return AutomationTrust::Trusted;
         }
-        let Ok(mut trust) = self.trust.lock() else {
-            return AutomationTrust::Pending;
-        };
+        let mut trust = lock(&self.trust);
         match trust.get(content_hash) {
             Some(record) if matches!(record.verdict, TrustVerdict::Approved) => {
                 AutomationTrust::Approved
@@ -670,17 +677,10 @@ impl AutomationsRegistry {
 
     fn tick_cron(&self) -> Result<(), AutomationError> {
         let minute = now_minutes();
-        let automations: Vec<AutomationRuntime> = self
-            .automations
-            .lock()
-            .map_err(|_| AutomationError::LockPoisoned)?
-            .values()
-            .cloned()
-            .collect();
-        let mut cron_minutes = self
-            .cron_minutes
-            .lock()
-            .map_err(|_| AutomationError::LockPoisoned)?;
+        let automations: Vec<AutomationRuntime> =
+            lock(&self.automations).values().cloned().collect();
+        let mut cron_minutes = lock(&self.cron_minutes);
+        let mut first_error = None;
         for automation in automations {
             let Some(schedule) = automation.schedule.as_deref() else {
                 continue;
@@ -695,10 +695,15 @@ impl AutomationsRegistry {
                 && cron_minutes.get(&automation.info.id) != Some(&minute)
             {
                 cron_minutes.insert(automation.info.id.clone(), minute);
-                self.send_sidecar(&json!({ "type": "runNow", "id": automation.info.id }))?;
+                // One automation's failure must not skip the others due now.
+                if let Err(error) =
+                    self.send_sidecar(&json!({ "type": "runNow", "id": automation.info.id }))
+                {
+                    first_error.get_or_insert(error);
+                }
             }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     fn handle_sidecar_event(&self, event: SidecarEvent) {
@@ -711,7 +716,8 @@ impl AutomationsRegistry {
                 trigger_kind,
                 schedule,
             } => {
-                if let Ok(mut automations) = self.automations.lock() {
+                {
+                    let mut automations = lock(&self.automations);
                     if let Some(runtime) = automations.get_mut(&id) {
                         runtime.info.name = name;
                         runtime.info.description = description;
@@ -724,7 +730,8 @@ impl AutomationsRegistry {
                 self.broadcast_changed();
             }
             SidecarEvent::Status { id, status } => {
-                if let Ok(mut automations) = self.automations.lock() {
+                {
+                    let mut automations = lock(&self.automations);
                     if let Some(runtime) = automations.get_mut(&id) {
                         runtime.info.status = status;
                         if matches!(runtime.info.status, AutomationStatus::Running) {
@@ -736,7 +743,8 @@ impl AutomationsRegistry {
             }
             SidecarEvent::Error { id, error } => {
                 if let Some(id) = id {
-                    if let Ok(mut automations) = self.automations.lock() {
+                    {
+                        let mut automations = lock(&self.automations);
                         if let Some(runtime) = automations.get_mut(&id) {
                             runtime.info.status = AutomationStatus::Error;
                             runtime.info.error = Some(error);
@@ -756,7 +764,8 @@ impl AutomationsRegistry {
                 eprintln!("automation {id} {level}: {message} {data}");
             }
             SidecarEvent::Unloaded { id } => {
-                if let Ok(mut automations) = self.automations.lock() {
+                {
+                    let mut automations = lock(&self.automations);
                     if let Some(runtime) = automations.get_mut(&id) {
                         runtime.info.status = AutomationStatus::Pending;
                     }
@@ -771,36 +780,28 @@ impl AutomationsRegistry {
             subscription: ProtocolEventKind::AutomationPending,
             payload: json!({ "automation": automation }),
         };
-        if let Ok(mut subscribers) = self.pending_subscribers.lock() {
+        {
+            let mut subscribers = lock(&self.pending_subscribers);
             subscribers.retain(|tx| tx.send(event.clone()).is_ok());
         }
     }
 
     fn broadcast_changed(&self) {
-        let Ok(automations) = self.list() else {
-            return;
-        };
+        let automations = self.list();
         let event = EventFrame::Delta {
             subscription: ProtocolEventKind::AutomationsChanged,
             payload: serde_json::to_value(automations).unwrap_or_else(|_| Value::Array(Vec::new())),
         };
-        if let Ok(mut subscribers) = self.changed_subscribers.lock() {
+        {
+            let mut subscribers = lock(&self.changed_subscribers);
             subscribers.retain(|tx| tx.send(event.clone()).is_ok());
         }
     }
 
     fn persist_state(&self) -> Result<(), AutomationError> {
         let state = PersistedState {
-            trust: self
-                .trust
-                .lock()
-                .map_err(|_| AutomationError::LockPoisoned)?
-                .clone(),
-            projects: self
-                .projects
-                .lock()
-                .map_err(|_| AutomationError::LockPoisoned)?
-                .clone(),
+            trust: lock(&self.trust).clone(),
+            projects: lock(&self.projects).clone(),
         };
         fs::create_dir_all(&self.server_dir)
             .map_err(|err| AutomationError::Operation(format!("create state dir: {err}")))?;
@@ -811,28 +812,58 @@ impl AutomationsRegistry {
     }
 }
 
+/// One running sidecar process and when it started.
+struct RunningSidecar {
+    child: Child,
+    started: Instant,
+}
+
+/// Supervises the single `pragma-automations` sidecar.
+///
+/// Spawning is gated by a [`Backoff`]: a sidecar that keeps exiting within
+/// [`HEALTHY_UPTIME`] is restarted with exponential delay, and one that cannot
+/// be spawned at all because its binary is missing opens the circuit and is
+/// re-checked only every [`RESPAWN_MAX`] — each state logged once, not every
+/// scan and cron tick.
 struct AutomationSidecar {
     tx: Sender<SidecarEvent>,
-    child: Mutex<Option<Child>>,
+    make_command: fn() -> Command,
+    child: Mutex<Option<RunningSidecar>>,
     stdin: Mutex<Option<ChildStdin>>,
+    backoff: Mutex<Backoff>,
+    /// Why the last start failed, reported to callers while backing off.
+    last_error: Mutex<String>,
+    log: LogGate,
 }
 
 impl AutomationSidecar {
     fn new(tx: Sender<SidecarEvent>) -> Self {
+        Self::with_command(tx, sidecar_command)
+    }
+
+    fn with_command(tx: Sender<SidecarEvent>, make_command: fn() -> Command) -> Self {
         Self {
             tx,
+            make_command,
             child: Mutex::new(None),
             stdin: Mutex::new(None),
+            backoff: Mutex::new(Backoff::new(RESPAWN_BASE, RESPAWN_MAX)),
+            last_error: Mutex::new(String::new()),
+            log: LogGate::new(LOG_REPEAT_EVERY),
         }
     }
 
-    fn send(&self, command: &Value) -> Result<(), AutomationError> {
-        self.ensure_running()?;
+    /// Whether a sidecar process is currently alive.
+    fn is_running(&self) -> bool {
+        lock(&self.child)
+            .as_mut()
+            .is_some_and(|running| matches!(running.child.try_wait(), Ok(None)))
+    }
+
+    /// Writes one command line to the running sidecar.
+    fn write(&self, command: &Value) -> Result<(), AutomationError> {
         let result = {
-            let mut stdin = self
-                .stdin
-                .lock()
-                .map_err(|_| AutomationError::LockPoisoned)?;
+            let mut stdin = lock(&self.stdin);
             let Some(stdin) = stdin.as_mut() else {
                 return Err(AutomationError::SidecarDisconnected(
                     "automation sidecar stdin unavailable".to_string(),
@@ -843,7 +874,7 @@ impl AutomationSidecar {
         match result {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
-                self.reset()?;
+                self.reset("its input pipe closed");
                 Err(AutomationError::SidecarDisconnected(err.to_string()))
             }
             Err(err) => Err(AutomationError::Operation(format!(
@@ -852,72 +883,114 @@ impl AutomationSidecar {
         }
     }
 
-    fn reset(&self) -> Result<(), AutomationError> {
-        let child = {
-            let mut child = self
-                .child
-                .lock()
-                .map_err(|_| AutomationError::LockPoisoned)?;
-            let child = child.take();
-            self.stdin
-                .lock()
-                .map_err(|_| AutomationError::LockPoisoned)?
-                .take();
-            child
-        };
-        if let Some(mut child) = child {
-            let _ = child.kill();
-            let _ = child.wait();
+    /// Kills the sidecar (with anything it started) and reaps it.
+    fn reset(&self, reason: &str) {
+        let running = lock(&self.child).take();
+        lock(&self.stdin).take();
+        if let Some(running) = running {
+            self.retire(running, reason);
         }
-        Ok(())
     }
 
-    fn clear_exited_child(&self) -> Result<bool, AutomationError> {
-        let mut child = self
-            .child
-            .lock()
-            .map_err(|_| AutomationError::LockPoisoned)?;
-        let Some(process) = child.as_mut() else {
-            return Ok(false);
-        };
-        let Some(status) = process
-            .try_wait()
-            .map_err(|err| AutomationError::Operation(format!("poll automation sidecar: {err}")))?
-        else {
-            return Ok(false);
-        };
-        eprintln!("automation sidecar exited: {status}");
-        child.take();
-        self.stdin
-            .lock()
-            .map_err(|_| AutomationError::LockPoisoned)?
-            .take();
-        Ok(true)
+    /// Ends and reaps a sidecar that is being replaced, recording how long it
+    /// lived for the respawn backoff.
+    fn retire(&self, mut running: RunningSidecar, reason: &str) {
+        if matches!(running.child.try_wait(), Ok(None)) {
+            let _ = pragma_platform::process::kill_tree(running.child.id());
+            let _ = running.child.kill();
+        }
+        let _ = running.child.wait();
+        let lived = running.started.elapsed();
+        let mut backoff = lock(&self.backoff);
+        if lived < HEALTHY_UPTIME {
+            let delay = backoff.failed(Instant::now());
+            drop(backoff);
+            // The reason, not the uptime, is the message: an uptime that
+            // differs every time would defeat the de-duplication.
+            self.log.failure(
+                "exit",
+                &format!(
+                    "automation sidecar stopped soon after starting ({reason}); restarting with \
+                     backoff (next in {}s)",
+                    delay.as_secs()
+                ),
+            );
+        } else {
+            backoff.succeeded();
+            drop(backoff);
+            self.log.clear("exit");
+            eprintln!("automation sidecar stopped ({reason}); restarting it");
+        }
     }
 
-    fn ensure_running(&self) -> Result<(), AutomationError> {
-        let has_child = self
-            .child
-            .lock()
-            .map_err(|_| AutomationError::LockPoisoned)?
-            .is_some();
-        if has_child && !self.clear_exited_child()? {
-            return Ok(());
+    /// Starts the sidecar unless one is running. Returns `true` when it started
+    /// a new one (whose automations must then be loaded).
+    fn ensure_running(&self) -> Result<bool, AutomationError> {
+        let mut current = lock(&self.child);
+        if let Some(running) = current.as_mut() {
+            let reason = match running.child.try_wait() {
+                Ok(None) => return Ok(false),
+                Ok(Some(status)) => format!("exited: {status}"),
+                Err(error) => format!("could not be polled: {error}"),
+            };
+            lock(&self.stdin).take();
+            if let Some(running) = current.take() {
+                self.retire(running, &reason);
+            }
         }
-        let mut command = sidecar_command();
+        let now = Instant::now();
+        {
+            let backoff = lock(&self.backoff);
+            if !backoff.ready(now) {
+                return Err(AutomationError::SidecarUnavailable(format!(
+                    "{}; next attempt in {}s",
+                    lock(&self.last_error),
+                    backoff.remaining(now).as_secs()
+                )));
+            }
+        }
+        let mut command = (self.make_command)();
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(|err| {
-            AutomationError::Operation(format!("spawn automation sidecar: {err}"))
-        })?;
-        let stdin = child.stdin.take().ok_or_else(|| {
-            AutomationError::Operation("automation sidecar stdin missing".to_string())
-        })?;
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => return Err(self.spawn_failed(&error, now)),
+        };
+        if lock(&self.backoff).is_open() {
+            // The circuit opened on a missing binary; it is back.
+            lock(&self.backoff).succeeded();
+            self.log
+                .recovered("spawn", "automation sidecar is available again");
+        }
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AutomationError::Operation(
+                "automation sidecar stdin missing".to_string(),
+            ));
+        };
+        if let Err(error) = self.drain_output(&mut child) {
+            // An undrained pipe would eventually stall the sidecar on a write.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(self.spawn_failed(&error, now));
+        }
+        *lock(&self.stdin) = Some(stdin);
+        *current = Some(RunningSidecar {
+            child,
+            started: now,
+        });
+        Ok(true)
+    }
+
+    /// Starts the threads that read the sidecar's stdout (events) and stderr
+    /// (logged), so neither pipe can fill up and stall it.
+    fn drain_output(&self, child: &mut Child) -> std::io::Result<()> {
         if let Some(stdout) = child.stdout.take() {
             let tx = self.tx.clone();
-            thread::spawn(move || {
+            spawn_thread("automations-stdout", move || {
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                     match serde_json::from_str::<SidecarEvent>(&line) {
                         Ok(event) => {
@@ -928,24 +1001,44 @@ impl AutomationSidecar {
                         }
                     }
                 }
-            });
+            })?;
         }
         if let Some(stderr) = child.stderr.take() {
-            thread::spawn(move || {
+            spawn_thread("automations-stderr", move || {
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                     eprintln!("automation sidecar: {line}");
                 }
-            });
+            })?;
         }
-        *self
-            .stdin
-            .lock()
-            .map_err(|_| AutomationError::LockPoisoned)? = Some(stdin);
-        *self
-            .child
-            .lock()
-            .map_err(|_| AutomationError::LockPoisoned)? = Some(child);
         Ok(())
+    }
+
+    /// Records a failed spawn. A missing (or non-executable) binary will not
+    /// fix itself, so it opens the circuit; anything else backs off.
+    fn spawn_failed(&self, error: &std::io::Error, now: Instant) -> AutomationError {
+        let message = format!("spawn automation sidecar: {error}");
+        let permanent = matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+        );
+        let mut backoff = lock(&self.backoff);
+        if permanent {
+            backoff.tripped(now);
+        } else {
+            backoff.failed(now);
+        }
+        drop(backoff);
+        let line = if permanent {
+            format!(
+                "{message}; automations are paused and the sidecar is re-checked every {}s",
+                RESPAWN_MAX.as_secs()
+            )
+        } else {
+            format!("{message}; retrying with backoff")
+        };
+        self.log.failure("spawn", &line);
+        lock(&self.last_error).clone_from(&message);
+        AutomationError::SidecarUnavailable(message)
     }
 }
 
@@ -971,7 +1064,8 @@ fn sidecar_command() -> Command {
             .env("PRAGMA_AUTOMATIONS_CACHE", automation_cache_dir());
         command
     } else {
-        let mut command = pragma_platform::process::command(sidecar_executable(SIDECAR_NAME));
+        let mut command =
+            pragma_platform::process::command(sidecar_executable(&executable_name(SIDECAR_NAME)));
         command.env("PRAGMA_AUTOMATIONS_CACHE", automation_cache_dir());
         command
     }
@@ -1115,13 +1209,14 @@ fn now_minutes() -> u64 {
 
 fn cron_matches(schedule: &str, minute: u64) -> bool {
     let parts: Vec<&str> = schedule.split_whitespace().collect();
-    if parts.len() != 5 {
+    let [minute_field, hour_field, day_field, month_field, weekday_field] = parts[..] else {
         return false;
-    }
+    };
     // Derive the real calendar fields from a UTC timestamp instead of assuming
     // fixed 31-day months, so day-of-month and month cron fields fire correctly.
-    let Some(when) = i64::try_from(minute * 60)
-        .ok()
+    let Some(when) = minute
+        .checked_mul(60)
+        .and_then(|secs| i64::try_from(secs).ok())
         .and_then(|secs| DateTime::<Utc>::from_timestamp(secs, 0))
     else {
         return false;
@@ -1131,11 +1226,11 @@ fn cron_matches(schedule: &str, minute: u64) -> bool {
     let day = u64::from(when.day());
     let month = u64::from(when.month());
     let weekday = u64::from(when.weekday().num_days_from_sunday());
-    field_matches(parts[0], minute_of_hour, 0, 59)
-        && field_matches(parts[1], hour, 0, 23)
-        && field_matches(parts[2], day, 1, 31)
-        && field_matches(parts[3], month, 1, 12)
-        && field_matches(parts[4], weekday, 0, 6)
+    field_matches(minute_field, minute_of_hour, 0, 59)
+        && field_matches(hour_field, hour, 0, 23)
+        && field_matches(day_field, day, 1, 31)
+        && field_matches(month_field, month, 1, 12)
+        && field_matches(weekday_field, weekday, 0, 6)
 }
 
 fn next_matching_minute(schedule: &str, start: u64) -> Option<u64> {
@@ -1156,7 +1251,7 @@ fn part_matches(part: &str, value: u64, min: u64, max: u64) -> bool {
         .strip_prefix("*/")
         .and_then(|raw| raw.parse::<u64>().ok())
     {
-        return step != 0 && (value - min).is_multiple_of(step);
+        return step != 0 && value.saturating_sub(min).is_multiple_of(step);
     }
     if let Some((start, end)) = part.split_once('-') {
         let Ok(start) = start.parse::<u64>() else {
@@ -1174,9 +1269,75 @@ fn part_matches(part: &str, value: u64, min: u64, max: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        cron_matches, parse_metadata, read_state, replace_if_changed, PersistedState, SidecarEvent,
-        TrustRecord, TrustVerdict,
+        cron_matches, parse_metadata, read_state, replace_if_changed, AutomationError,
+        AutomationSidecar, PersistedState, SidecarEvent, TrustRecord, TrustVerdict,
     };
+
+    fn missing_binary() -> std::process::Command {
+        pragma_platform::process::command("/definitely/not/pragma-automations")
+    }
+
+    /// A missing sidecar binary is tried once, then refused fast until the
+    /// circuit's re-check time — not respawned on every scan and cron tick.
+    #[test]
+    fn a_missing_sidecar_opens_the_circuit() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let sidecar = AutomationSidecar::with_command(tx, missing_binary);
+        let first = sidecar.ensure_running().expect_err("missing binary");
+        assert!(
+            matches!(&first, AutomationError::SidecarUnavailable(message) if message.contains("spawn")),
+            "{first:?}"
+        );
+        assert!(super::lock(&sidecar.backoff).is_open());
+        for _ in 0..50 {
+            let error = sidecar.ensure_running().expect_err("still missing");
+            assert!(
+                matches!(&error, AutomationError::SidecarUnavailable(message) if message.contains("next attempt")),
+                "{error:?}"
+            );
+        }
+        assert_eq!(super::lock(&sidecar.backoff).failures(), 1, "spawned once");
+        assert!(!sidecar.is_running());
+    }
+
+    #[cfg(unix)]
+    fn exits_immediately() -> std::process::Command {
+        let mut command = pragma_platform::process::command("sh");
+        command.args(["-c", "exit 0"]);
+        command
+    }
+
+    /// A sidecar that exits right after starting is restarted with backoff,
+    /// not on every request.
+    #[cfg(unix)]
+    #[test]
+    fn a_crash_looping_sidecar_is_backed_off() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let sidecar = AutomationSidecar::with_command(tx, exits_immediately);
+        assert!(sidecar.ensure_running().expect("first start"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while sidecar.is_running() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let error = sidecar.ensure_running().expect_err("backing off");
+        assert!(
+            matches!(error, AutomationError::SidecarUnavailable(_)),
+            "{error:?}"
+        );
+        assert_eq!(super::lock(&sidecar.backoff).failures(), 1);
+        assert!(
+            super::lock(&sidecar.child).is_none(),
+            "the dead child was reaped"
+        );
+    }
+
+    #[test]
+    fn malformed_cron_fields_never_match() {
+        assert!(!cron_matches("* * * *", 123));
+        assert!(!cron_matches("*/0 * * * *", 123));
+        assert!(!cron_matches("a-b * * * *", 123));
+        assert!(!cron_matches("* * * * *", u64::MAX));
+    }
 
     #[test]
     fn read_state_rekeys_trust_onto_content_hash() {

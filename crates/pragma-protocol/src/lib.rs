@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub mod limits;
+pub mod logfile;
 pub mod scrollback;
 
 pub use pragma_constants::{

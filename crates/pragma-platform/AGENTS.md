@@ -16,19 +16,21 @@ target, return an `Err` that says so. Do not no-op.
 
 ## The seams
 
-| Module    | Unix                                                                          | Windows                                                    |
-| --------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `desktop` | Explicit app focus by pid through AppKit on macOS; unsupported on Linux       | `WScript.Shell.AppActivate`                                |
-| `ipc`     | `std::os::unix::net`                                                          | `uds_windows` (`AF_UNIX`, Windows 10 1803+)                |
-| `path`    | `std::fs::canonicalize`                                                       | …then strip the `\\?\` verbatim prefix                     |
-| `perms`   | `chmod` `0600`/`0700`                                                         | `icacls /inheritance:r /grant:r <user>:(F)`                |
-| `process` | `sysinfo`, `kill`, `pkill`, `ps`; `signal-hook` terminal signals              | `sysinfo`, `taskkill`, `tasklist`; `ctrlc` console events  |
-| `shell`   | `$SHELL`, else the constants default                                          | probe `pwsh.exe` then `powershell.exe`                     |
-| `wsl`     | no distributions, ever                                                        | parse `wsl.exe --list --verbose`                           |
-| `install` | `hdiutil`/`ditto` swap; `pkexec` pkg                                          | NSIS `-setup.exe /S` via PowerShell helper                 |
-| `power`   | `caffeinate` / `systemd-inhibit`                                              | PowerShell `SetThreadExecutionState`                       |
-| `disk`    | `st_blocks * 512`; `(dev, ino)` dedup                                         | apparent `len()`; no link identity (stable `std` has none) |
-| `dock`    | macOS: `applicationDockMenu:` on tao's delegate; Linux: `.desktop` `Actions=` | jump-list tasks (`ICustomDestinationList`)                 |
+| Module        | Unix                                                                          | Windows                                                    |
+| ------------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `desktop`     | Explicit app focus by pid through AppKit on macOS; unsupported on Linux       | `WScript.Shell.AppActivate`                                |
+| `ipc`         | `std::os::unix::net`                                                          | `uds_windows` (`AF_UNIX`, Windows 10 1803+)                |
+| `path`        | `std::fs::canonicalize`                                                       | …then strip the `\\?\` verbatim prefix                     |
+| `perms`       | `chmod` `0600`/`0700`                                                         | `icacls /inheritance:r /grant:r <user>:(F)`                |
+| `process`     | `sysinfo`, `kill`, `pkill`, `ps`; `signal-hook` terminal signals              | `sysinfo`, `taskkill`, `tasklist`; `ctrlc` console events  |
+| `shell`       | `$SHELL`, else the constants default                                          | probe `pwsh.exe` then `powershell.exe`                     |
+| `wsl`         | no distributions, ever                                                        | parse `wsl.exe --list --verbose`                           |
+| `install`     | `hdiutil`/`ditto` swap; `pkexec` pkg                                          | NSIS `-setup.exe /S` via PowerShell helper                 |
+| `power`       | `caffeinate` / `systemd-inhibit`                                              | PowerShell `SetThreadExecutionState`                       |
+| `disk`        | `st_blocks * 512`; `(dev, ino)` dedup                                         | apparent `len()`; no link identity (stable `std` has none) |
+| `dock`        | macOS: `applicationDockMenu:` on tao's delegate; Linux: `.desktop` `Actions=` | jump-list tasks (`ICustomDestinationList`)                 |
+| `descriptors` | count of `/dev/fd` entries (diagnostics for `EMFILE`)                         | `None`: no descriptor table or limit to report             |
+| `signals`     | `signal-hook` iterator thread for `SIGTERM`/`SIGINT`/`SIGHUP`                 | `ctrlc` (Ctrl-C/Ctrl-Break, reported as `Interrupt`)       |
 
 ### `dock` — the only `unsafe` in the workspace
 
@@ -92,6 +94,10 @@ CREATE_NO_WINDOW`), used for children that must outlive the app — the server s
 from this process's process group. A short-lived query must not do that, and
 `DETACHED_PROCESS` must never be added (it makes Windows ignore `CREATE_NO_WINDOW`).
 
+`signals::on_termination` is the opposite of `survive_terminal_signals`: it runs a
+handler (log, then exit 128+n) on the first termination signal, for a server that wants
+its death recorded. Never combine the two in one process.
+
 `process::exit_signal` exposes a Unix child termination signal and returns `None` on Windows.
 `process::survive_terminal_signals` keeps a supervisor alive through terminal cancellation
 so it can report the child's real exit (`pragma-cli agent run` uses it). On Windows it
@@ -119,6 +125,13 @@ only creates PE images. Rust’s `Command` invokes `cmd.exe` and quotes its comm
 `pragma_core::process_env::command`), never a bare name, or the resolver hands back the
 extensionless POSIX script npm writes beside the shim. That combination is what made the
 official plugin installer report "npm not found" on Windows.
+
+There is **no kill-by-name** helper. `kill_matching` used to back a "lock file has no
+pid" fallback in `pragma-client` and took down every `pragma-server` on the machine —
+other channels and other users included. Address a process by the pid its owner
+recorded, confirmed with `is_running`; when that record cannot be read (Windows' mandatory
+file locks), `find_by_environment` identifies one _launch_ by environment values only it
+carries, never a program by name.
 
 ### `ipc` — why `AF_UNIX` and not named pipes
 

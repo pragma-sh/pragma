@@ -8,6 +8,7 @@
 //!
 //! The seams live here:
 //!
+//! - [`descriptors`] — how many file descriptors this process holds.
 //! - [`desktop`] — bringing an existing app forward for explicit user navigation.
 //! - [`disk`] — how many bytes a file occupies on disk, and which hard-linked
 //!   entries share one copy of the data.
@@ -22,8 +23,10 @@
 //! - [`process`] — killing a process, asking whether one is alive, and
 //!   spawning a child without flashing a console window.
 //! - [`shell`] — resolving the interactive shell a PTY should launch.
+//! - [`signals`] — observing a request to terminate before exiting.
 //! - [`wsl`] — enumerating the WSL distributions a machine has installed.
 
+pub mod descriptors;
 pub mod desktop;
 pub mod disk;
 pub mod dock;
@@ -34,4 +37,5 @@ pub mod perms;
 pub mod power;
 pub mod process;
 pub mod shell;
+pub mod signals;
 pub mod wsl;

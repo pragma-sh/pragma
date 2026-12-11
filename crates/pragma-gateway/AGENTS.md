@@ -13,8 +13,12 @@
   update; a new port would strand the tunnel (the phone sees "couldn't reach the
   desktop") and, for anonymous tunnels, force a new URL and a re-pair. Same reasoning as
   the persisted token below. Never make the port a constant.
-- Write `gateway.json` beside `daemon.sock` with `{ port, token, pid, protocolVersion }`
-  using mode `0600`.
+- Write `gateway.json` beside `daemon.sock` with `{ port, token, pid, protocolVersion,
+instanceId }` using mode `0600`. `instanceId` is random per process and is also in
+  the `/v1/health` body; whoever kills a stale gateway (a successor here, the desktop
+  supervisor) first checks that the process answering on `port` reports that id, so a
+  recycled pid is never signalled. Files from older gateways lack it and fall back to
+  the process-name check.
 - Begin serving HTTP immediately after writing `gateway.json`. Post-discovery work such
   as plugin catalog refresh must run in background; model providers may take seconds and
   must not leave an advertised gateway unable to accept requests.
@@ -32,6 +36,18 @@
   a previous app build) is killed and replaced — otherwise a protocol bump deadlocks
   every future gateway start (the app rejects the mismatched `gateway.json`, spawns a new
   gateway, and the new gateway refuses because the old one still answers `/v1/health`).
+- **Exit when orphaned** (`watchdog.rs`). Every 10s the gateway checks that
+  `gateway.json` still names its pid and that the server still speaks its protocol; two
+  consecutive "superseded" checks or ~1 minute of protocol mismatch exit the process.
+  A server that is merely unreachable never does. The gateway never spawns, signals,
+  or replaces a server (`PragmaClient::new_socket` has no bootstrap); only the desktop
+  starts gateways, and it starts a matching one.
+- **Server outages are a fast `503`, logged on state change.** `GatewayError::Transport`
+  (socket unreachable / connection broke) answers `503` with code `serverUnavailable`
+  so clients retry; a protocol mismatch is `503` too. `GatewayClient` logs "unavailable"
+  once when an outage starts and "reachable again" once when it ends — never per request
+  (`is_worth_logging`). A stale gateway once wrote ~200 MB this way. The desktop caps
+  `gateway.log` (it opens the file); keep any new log output state-change-only.
 - Require `Authorization: Bearer <token>` for every route except `GET /v1/health`.
 - Translate HTTP requests to existing `pragma-client` calls over the Unix socket.
 - Stream session, agent, and subscription events as NDJSON. Do not use SSE or WebSockets.
@@ -132,6 +148,15 @@ to it (`src/push/`). Two background threads start with the gateway and reconnect
 forever: one mirrors the desktop's `workspace` snapshot (to turn ids into project /
 worktree / tab names), one reads the agent status stream and delivers.
 
+- **Reconnects back off.** Both threads use `backoff.rs`: exponential from 1s to 1min
+  with ±25% jitter, reset only after a stream stayed up 30s, and a failure streak is
+  logged once when it starts and once on reconnect (`TransitionLog`).
+- **Expo batch rejections are split, not dropped.** Expo answers a whole batch `400`
+  when one message is refused — e.g. `PUSH_TOO_MANY_EXPERIENCE_IDS` when a phone runs a
+  dev build beside a store build (tokens from two Expo projects). `push/expo.rs` logs the
+  `errors[]` body and resends that batch one message at a time. Only a
+  `DeviceNotRegistered` ticket removes a token; each distinct delivery error is logged
+  once (`log_once`).
 - **Registration lives on the device record.** A push token is one more field on the
   `gateway-devices.json` entry keyed by `x-pragma-device-id`, so it inherits the
   owner-only file and the existing identity. `record()` must copy the push fields

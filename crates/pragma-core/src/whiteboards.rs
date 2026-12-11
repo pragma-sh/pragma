@@ -5,14 +5,14 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use chrono::Utc;
-use excalidraw_image::raster::{svg_to_png, RasterOptions};
 use pragma_constants::{ExcalidrawScene, Whiteboard, WhiteboardViewResult, CONSTANTS};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::{whiteboard_render, CoreError, CoreResult};
+use crate::whiteboard_render::WhiteboardRenderer;
+use crate::{CoreError, CoreResult};
 
 /// One whiteboard operation served by the host owning its worktree.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -59,15 +59,28 @@ pub enum WhiteboardsRequest {
 
 /// SQLite-backed whiteboard store. Connections are short-lived so the store is
 /// safe to share across the server's thread-per-client RPC handlers.
+///
+/// PNG views are rendered out of process by `renderer` (see
+/// [`crate::whiteboard_render`]): V8 aborts its whole process on a fatal error,
+/// so it never runs inside a long-lived host.
 pub struct WhiteboardStore {
     database_path: PathBuf,
+    renderer: WhiteboardRenderer,
 }
 
 impl WhiteboardStore {
-    /// Opens or creates the store under the server's owner-only state directory.
+    /// Opens or creates the store under the server's owner-only state directory,
+    /// rendering through this binary's own helper mode
+    /// ([`WhiteboardRenderer::current_exe`]).
     pub fn new(state_dir: &Path) -> CoreResult<Self> {
+        Self::with_renderer(state_dir, WhiteboardRenderer::current_exe())
+    }
+
+    /// Opens or creates the store with an explicit render helper.
+    pub fn with_renderer(state_dir: &Path, renderer: WhiteboardRenderer) -> CoreResult<Self> {
         let store = Self {
             database_path: state_dir.join(&CONSTANTS.whiteboards.database_file),
+            renderer,
         };
         store.connection()?;
         Ok(store)
@@ -293,17 +306,7 @@ impl WhiteboardStore {
         let board = self.get(worktree_id, id)?;
         let scene = serde_json::to_string(&board.scene)
             .map_err(|error| CoreError::Operation(error.to_string()))?;
-        let svg = whiteboard_render::render_svg(scene, dark)?;
-        let max = u32::try_from(CONSTANTS.whiteboards.max_render_dimension.get())
-            .map_err(|error| CoreError::Operation(error.to_string()))?;
-        let png = svg_to_png(
-            &svg,
-            &RasterOptions {
-                scale: None,
-                max: Some(max),
-            },
-        )
-        .map_err(|error| CoreError::Operation(format!("rasterize whiteboard: {error}")))?;
+        let png = self.renderer.render_png(&scene, dark)?;
         Ok(WhiteboardViewResult {
             data: base64::engine::general_purpose::STANDARD.encode(png),
         })
@@ -596,49 +599,25 @@ mod tests {
         assert_eq!(store.list("wt-1", Some("_")).expect("search").len(), 1);
     }
 
+    /// A store whose renders run in a helper process (this test binary).
+    fn rendering_store(directory: &std::path::Path) -> WhiteboardStore {
+        WhiteboardStore::with_renderer(
+            directory,
+            crate::whiteboard_render::tests::fake_helper("render"),
+        )
+        .expect("store")
+    }
+
     #[test]
     fn renders_png() {
         let directory = tempfile::tempdir().expect("temporary directory");
-        let store = WhiteboardStore::new(directory.path()).expect("store");
+        let store = rendering_store(directory.path());
         let board = store
             .create(
                 "wt-1",
                 "Rectangle",
-                &serde_json::from_value(json!({
-                    "type": "excalidraw",
-                    "version": 2,
-                    "source": "pragma",
-                    "elements": [{
-                        "id": "rectangle-1",
-                        "type": "rectangle",
-                        "x": 0,
-                        "y": 0,
-                        "width": 100,
-                        "height": 50,
-                        "angle": 0,
-                        "strokeColor": "#000000",
-                        "backgroundColor": "transparent",
-                        "fillStyle": "solid",
-                        "strokeWidth": 1,
-                        "strokeStyle": "solid",
-                        "roughness": 1,
-                        "opacity": 100,
-                        "groupIds": [],
-                        "frameId": null,
-                        "roundness": null,
-                        "seed": 1,
-                        "version": 1,
-                        "versionNonce": 1,
-                        "isDeleted": false,
-                        "boundElements": null,
-                        "updated": 0,
-                        "link": null,
-                        "locked": false
-                    }],
-                    "appState": { "viewBackgroundColor": "#ffffff" },
-                    "files": {}
-                }))
-                .expect("valid scene"),
+                &serde_json::from_str(crate::whiteboard_render::tests::RECTANGLE_SCENE)
+                    .expect("valid scene"),
             )
             .expect("create");
         let rendered = store.view("wt-1", &board.id, false).expect("render");
@@ -646,14 +625,14 @@ mod tests {
         let png = base64::engine::general_purpose::STANDARD
             .decode(&rendered.data)
             .expect("base64");
-        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert_ne!(rendered.data, dark_rendered.data);
     }
 
     #[test]
     fn renders_empty_board_png() {
         let directory = tempfile::tempdir().expect("temporary directory");
-        let store = WhiteboardStore::new(directory.path()).expect("store");
+        let store = rendering_store(directory.path());
         let board = store
             .create(
                 "wt-1",
@@ -673,6 +652,28 @@ mod tests {
         let png = base64::engine::general_purpose::STANDARD
             .decode(rendered.data)
             .expect("base64");
-        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn a_crashing_renderer_fails_the_view_and_leaves_the_store_usable() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let store = WhiteboardStore::with_renderer(
+            directory.path(),
+            crate::whiteboard_render::tests::fake_helper("abort"),
+        )
+        .expect("store");
+        let board = store.create("wt-1", "Doomed", &scene("x")).expect("create");
+        let error = store
+            .handle(json!({ "action": "view", "worktreeId": "wt-1", "id": board.id }))
+            .expect_err("crashed render");
+        assert!(
+            matches!(&error, CoreError::Operation(message) if message.contains("crashed")),
+            "{error:?}"
+        );
+        assert_eq!(
+            store.get("wt-1", &board.id).expect("still readable").title,
+            "Doomed"
+        );
     }
 }

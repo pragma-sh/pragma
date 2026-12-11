@@ -2,34 +2,43 @@
 //! agent catalog + icon-asset map it publishes, and serves both over the
 //! `plugins` RPC domain.
 //!
-//! Mirrors the `automations` sidecar supervisor: a lazily (re)spawned child with
-//! a stdout reader thread. The sidecar resolves plugin agent contributions in
-//! TypeScript (it can `import()` plugin bundles) and reports a `catalog` event;
-//! the last catalog is cached so a sidecar crash never blanks the catalog — the
-//! next request re-sends `load` to the respawned child, and the cache holds until
-//! its fresh publish arrives.
+//! The catalog is **stale-while-revalidate**. A caller that can be answered
+//! from the cached catalog (or the last good one persisted beside the socket,
+//! see [`snapshot`]) is answered at once while any needed load runs in the
+//! background; only a caller with nothing to serve waits, bounded. Loads are
+//! coordinated by [`load::LoadTracker`]: concurrent callers share the load in
+//! flight, a load a caller gave up on still settles the state when its catalog
+//! arrives, and failures retry with backoff rather than once per caller. The
+//! child is supervised by [`sidecar::PluginsSidecar`], whose death fails its
+//! pending requests and its in-flight load immediately.
+//!
+//! Every lock here recovers from poisoning: each guarded value is replaced
+//! whole, never left half-written, so a panic elsewhere must not brick the
+//! catalog for the rest of the server's life.
+
+mod load;
+mod sidecar;
+mod snapshot;
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender, SyncSender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread;
-use std::time::Duration;
-#[cfg(not(test))]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use crate::sidecar::{sidecar_executable, workspace_root};
 use base64::Engine;
 use pragma_constants::CONSTANTS;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
 
-const SIDECAR_NAME: &str = "pragma-plugins";
+use self::load::{LoadKey, LoadTracker, Next};
+use self::sidecar::{Incoming, PluginsSidecar, SidecarLink};
+use self::snapshot::Snapshot;
+use crate::sidecar::supervise::{lock, LogGate};
 
 /// File beside `daemon.sock` holding the last registered plugin roots, so a
 /// server restarted while the desktop app is closed still resolves
@@ -38,10 +47,14 @@ const PLUGIN_ROOTS_FILE: &str = "plugin-roots.json";
 
 /// Icons are capped at 256 KB so base64-in-JSON asset delivery stays cheap.
 const ASSET_MAX_BYTES: u64 = 256 * 1024;
-// Dynamic model providers execute host CLIs and routinely exceed the normal
-// request timeout on a cold start. Timing out too early leaves load state at
-// `NotStarted`, causing every catalog caller to enqueue another full reload.
-const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a caller with no catalog to serve waits for one. The sidecar
+/// bounds each plugin import and provider, so a load publishes well within it.
+const LOAD_WAIT: Duration = Duration::from_secs(30);
+/// A load in flight this long without publishing anything means the child is
+/// wedged (a plugin spinning synchronously): it is killed and respawned.
+const LOAD_STALL: Duration = Duration::from_mins(2);
+/// How often a waiter re-checks a sidecar that could not be spawned.
+const SIDECAR_RETRY_POLL: Duration = Duration::from_millis(250);
 const USAGE_LIMITS_TIMEOUT: Duration = Duration::from_mins(2);
 /// Account callbacks shell out to harness CLIs (`claude -p`, `codex app-server`)
 /// that can take tens of seconds on a cold start; usage shares the same bound.
@@ -49,12 +62,19 @@ const ACCOUNTS_REQUEST_TIMEOUT: Duration = Duration::from_mins(2);
 /// A resume callback imports the plugin bundle and builds one argv. The first
 /// import of a cold bundle is the slow part, so this shares the catalog bound.
 const AGENT_RESUME_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often an unchanged log line may repeat. Every load re-runs every
+/// provider, so one that fails for a reason that will not change (a gateway
+/// that is not up, a CLI that is not logged in) used to log on every load.
+const LOG_REPEAT: Duration = Duration::from_mins(10);
+/// Printed lines after which the de-duplication memory is cleared, so plugin
+/// messages with varying text cannot grow it without bound.
+const LOG_MEMORY: usize = 512;
 #[cfg(not(test))]
 const INITIAL_GATEWAY_WAIT: Duration = Duration::from_secs(5);
 
 type PendingSender = SyncSender<Result<Value, String>>;
-type PendingRequests = Arc<Mutex<HashMap<String, PendingSender>>>;
 
+/// Why a `plugins` operation failed.
 #[derive(Debug, Error)]
 pub enum PluginsError {
     #[error("asset not found: {0}")]
@@ -65,19 +85,17 @@ pub enum PluginsError {
     Operation(String),
     #[error("plugins sidecar disconnected: {0}")]
     SidecarDisconnected(String),
-    #[error("lock poisoned")]
-    LockPoisoned,
 }
 
 /// One hashed icon asset the sidecar reported: its bytes, its MIME type, and
 /// the file they came from.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct AssetEntry {
     path: String,
     mime: String,
     /// The icon's bytes, base64, as read when the sidecar hashed it. Absent
     /// only from an older sidecar, which the path read below still covers.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     base64: Option<String>,
 }
 
@@ -99,17 +117,6 @@ pub struct WatcherSpec {
     pub config: Value,
 }
 
-/// How far catalog loading has progressed. A load sent before the gateway
-/// discovery file exists resolves only static-model agents (dynamic model
-/// providers shell out through the gateway and fail), so it must be retried
-/// once gateway credentials appear.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LoadState {
-    NotStarted,
-    StartedWithoutGateway,
-    StartedWithGateway,
-}
-
 /// Events emitted by the `pragma-plugins` sidecar on stdout.
 #[derive(Debug, Deserialize)]
 #[serde(
@@ -120,17 +127,33 @@ enum LoadState {
 enum SidecarEvent {
     Ready,
     Catalog {
+        /// The `load` this catalog answers. A follow-up publish (slow work
+        /// finishing late) repeats its load's id.
+        #[serde(default)]
+        load_id: Option<u64>,
         catalog: Value,
         #[serde(default)]
         assets: HashMap<String, AssetEntry>,
         #[serde(default)]
         watchers: Vec<WatcherSpec>,
+        /// Agents and plugins that failed to resolve in this publish.
+        #[serde(default)]
+        failures: u32,
+    },
+    /// A load died before it could publish anything.
+    LoadFailed {
+        #[serde(default)]
+        load_id: Option<u64>,
+        #[serde(default)]
+        error: Option<String>,
     },
     Error {
         #[serde(default)]
         error: Option<String>,
     },
     Log {
+        #[serde(default)]
+        plugin_id: Option<String>,
         #[serde(default)]
         message: Option<String>,
     },
@@ -160,160 +183,196 @@ enum SidecarEvent {
     },
 }
 
+/// How long a catalog caller is willing to wait, and for what.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wait {
+    /// Only that the live child has been sent a load: a correlated request
+    /// waits inside the sidecar for the plugin imports, not for providers.
+    Sent,
+    /// Any catalog will do; wait only when nothing is cached.
+    Cached,
+    /// A catalog for the current roots; on timeout, a cached one still serves.
+    Current,
+}
+
+/// Wait bounds, shortened by tests.
+#[derive(Clone, Copy, Debug)]
+struct Timing {
+    load_wait: Duration,
+    load_stall: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            load_wait: LOAD_WAIT,
+            load_stall: LOAD_STALL,
+        }
+    }
+}
+
+/// Where the cached catalog came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheSource {
+    /// Nothing yet: a caller has to wait for the first publish.
+    Empty,
+    /// The last good catalog persisted by an earlier server process.
+    Snapshot,
+    /// Published by this process's sidecar.
+    Live,
+}
+
+/// The last catalog publish, served to every reader.
+struct CatalogCache {
+    catalog: Value,
+    assets: HashMap<String, AssetEntry>,
+    watchers: Vec<WatcherSpec>,
+    source: CacheSource,
+    /// Digest of the snapshot last written to disk.
+    persisted: Option<u64>,
+}
+
+impl CatalogCache {
+    fn new(snapshot: Option<Snapshot>) -> Self {
+        match snapshot {
+            Some(Snapshot {
+                catalog,
+                assets,
+                watchers,
+                ..
+            }) => Self {
+                catalog,
+                assets,
+                watchers,
+                source: CacheSource::Snapshot,
+                persisted: None,
+            },
+            None => Self {
+                catalog: json!({ "agents": [] }),
+                assets: HashMap::new(),
+                watchers: Vec::new(),
+                source: CacheSource::Empty,
+                persisted: None,
+            },
+        }
+    }
+}
+
+/// A correlated request waiting for its reply, and the child it went to.
+struct Pending {
+    generation: u64,
+    sender: PendingSender,
+}
+
 /// Owns the supervised sidecar plus the cached catalog + asset map.
 pub struct PluginsRegistry {
     server_dir: PathBuf,
-    sidecar: PluginsSidecar,
-    catalog: Arc<Mutex<Value>>,
-    assets: Arc<Mutex<HashMap<String, AssetEntry>>>,
-    watchers: Arc<Mutex<Vec<WatcherSpec>>>,
-    publish_revision: Arc<(Mutex<u64>, Condvar)>,
-    pending: PendingRequests,
+    link: Arc<dyn SidecarLink>,
+    cache: Mutex<CatalogCache>,
+    tracker: Mutex<LoadTracker>,
+    /// Signalled on every tracker transition (publish, settle, failure).
+    changed: Condvar,
+    pending: Mutex<HashMap<String, Pending>>,
     roots: Mutex<Vec<String>>,
-    load_state: Mutex<LoadState>,
-    /// The sidecar generation `load_state` describes; a respawned child has
-    /// loaded nothing, whatever the previous one had.
-    loaded_generation: AtomicU64,
-    reload_lock: Mutex<()>,
     server_boot_id: String,
+    log: HostLog,
+    timing: Timing,
 }
 
-/// Drains the sidecar's stdout events on a dedicated thread: caches each
-/// published catalog + asset map + watcher set, and hands correlated replies
-/// to their waiting requests.
-fn start_event_loop(
-    rx: mpsc::Receiver<SidecarEvent>,
-    catalog: Arc<Mutex<Value>>,
-    assets: Arc<Mutex<HashMap<String, AssetEntry>>>,
-    watchers: Arc<Mutex<Vec<WatcherSpec>>>,
-    publish_revision: Arc<(Mutex<u64>, Condvar)>,
-    pending: PendingRequests,
-) {
+/// The plugin host's stderr: each distinct line at most once per [`LOG_REPEAT`].
+struct HostLog {
+    gate: LogGate,
+    printed: AtomicUsize,
+}
+
+impl HostLog {
+    fn new() -> Self {
+        Self {
+            gate: LogGate::new(LOG_REPEAT),
+            printed: AtomicUsize::new(0),
+        }
+    }
+
+    fn log(&self, message: &str) {
+        let Some(line) = self.gate.should_log(message, message, Instant::now()) else {
+            return;
+        };
+        if self.printed.fetch_add(1, Ordering::Relaxed) >= LOG_MEMORY {
+            self.printed.store(0, Ordering::Relaxed);
+            self.gate.retain(|_| false);
+        }
+        eprintln!("{line}");
+    }
+}
+
+/// Drains the sidecar's events on a dedicated thread. A panic while handling
+/// one is logged and the loop keeps going: a dead loop would leave every
+/// later publish and reply unread.
+fn start_event_loop(rx: Receiver<Incoming>, registry: Weak<PluginsRegistry>) {
     thread::spawn(move || {
-        for event in rx {
-            match event {
-                SidecarEvent::Catalog {
-                    catalog: fresh,
-                    assets: fresh_assets,
-                    watchers: fresh_watchers,
-                } => {
-                    if let Ok(mut guard) = catalog.lock() {
-                        *guard = fresh;
-                    }
-                    if let Ok(mut guard) = assets.lock() {
-                        *guard = fresh_assets;
-                    }
-                    if let Ok(mut guard) = watchers.lock() {
-                        *guard = fresh_watchers;
-                    }
-                    let (revision, changed) = &*publish_revision;
-                    if let Ok(mut revision) = revision.lock() {
-                        *revision += 1;
-                        changed.notify_all();
-                    }
-                }
-                SidecarEvent::Error { error } => {
-                    eprintln!(
-                        "pragma-plugins sidecar error: {}",
-                        error.unwrap_or_default()
-                    );
-                }
-                SidecarEvent::Log { message } => {
-                    if let Some(message) = message {
-                        eprintln!("pragma-plugins: {message}");
-                    }
-                }
-                SidecarEvent::UsageLimits {
-                    request_id,
-                    providers,
-                    error,
-                } => {
-                    let result =
-                        error.map_or_else(|| Ok(providers.unwrap_or_else(|| json!([]))), Err);
-                    complete_pending(&pending, &request_id, result);
-                }
-                SidecarEvent::AccountsResult {
-                    request_id,
-                    value,
-                    error,
-                } => {
-                    let result = error.map_or_else(|| Ok(value.unwrap_or(Value::Null)), Err);
-                    complete_pending(&pending, &request_id, result);
-                }
-                SidecarEvent::AgentResumeResult {
-                    request_id,
-                    value,
-                    error,
-                } => {
-                    let result = error.map_or_else(
-                        || {
-                            value
-                                .map(|command| json!(command))
-                                .ok_or_else(|| "resume callback returned no command".to_string())
-                        },
-                        Err,
-                    );
-                    complete_pending(&pending, &request_id, result);
-                }
-                SidecarEvent::Ready => {}
+        for incoming in rx {
+            let Some(registry) = registry.upgrade() else {
+                break;
+            };
+            let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                registry.handle_incoming(incoming);
+            }));
+            if handled.is_err() {
+                eprintln!("plugins host: handling a sidecar event panicked; continuing");
             }
         }
     });
 }
 
 impl PluginsRegistry {
+    /// A registry for the server whose state lives in `server_dir`, serving
+    /// the persisted catalog (if any) until its sidecar publishes. Spawns no
+    /// child until the first caller needs one, except for the startup load.
     pub fn new(server_dir: PathBuf) -> Arc<Self> {
         let (tx, rx) = mpsc::channel();
-        let catalog = Arc::new(Mutex::new(json!({ "agents": [] })));
-        let assets = Arc::new(Mutex::new(HashMap::new()));
-        let watchers = Arc::new(Mutex::new(Vec::new()));
-        let publish_revision = Arc::new((Mutex::new(0), Condvar::new()));
-        let pending = Arc::new(Mutex::new(HashMap::new()));
-        let roots = load_persisted_roots(&server_dir);
-        let registry = Arc::new(Self {
+        let registry = Arc::new(Self::with_link(
             server_dir,
-            sidecar: PluginsSidecar::new(tx),
-            catalog: Arc::clone(&catalog),
-            assets: Arc::clone(&assets),
-            watchers: Arc::clone(&watchers),
-            publish_revision: Arc::clone(&publish_revision),
-            pending: Arc::clone(&pending),
-            roots: Mutex::new(roots),
-            load_state: Mutex::new(LoadState::NotStarted),
-            loaded_generation: AtomicU64::new(0),
-            reload_lock: Mutex::new(()),
-            server_boot_id: uuid::Uuid::new_v4().to_string(),
-        });
-        start_event_loop(
-            rx,
-            Arc::clone(&catalog),
-            Arc::clone(&assets),
-            Arc::clone(&watchers),
-            Arc::clone(&publish_revision),
-            Arc::clone(&pending),
-        );
+            Arc::new(PluginsSidecar::new(tx)),
+            Timing::default(),
+        ));
+        start_event_loop(rx, Arc::downgrade(&registry));
         #[cfg(not(test))]
         {
-            let initial_registry = Arc::clone(&registry);
+            let initial = Arc::clone(&registry);
             thread::spawn(move || {
+                // A load sent before the gateway is up resolves only static
+                // models; give it a moment so the first load can use it.
                 let deadline = Instant::now() + INITIAL_GATEWAY_WAIT;
-                while initial_registry.gateway_credentials().is_none() && Instant::now() < deadline
-                {
+                while initial.gateway_credentials().is_none() && Instant::now() < deadline {
                     thread::sleep(Duration::from_millis(100));
                 }
-                if initial_registry
-                    .load_state
-                    .lock()
-                    .is_ok_and(|state| *state != LoadState::NotStarted)
-                {
-                    return;
-                }
-                if let Err(error) = initial_registry.reload() {
-                    eprintln!("initial plugin load failed: {error}");
+                // Send, never wait: lifecycles (`onPragmaLoad`) need the load
+                // sent, and nobody is waiting on this thread for the result.
+                if let Err(error) = initial.refresh(Wait::Sent, false) {
+                    initial
+                        .log
+                        .log(&format!("initial plugin load failed: {error}"));
                 }
             });
         }
         registry
+    }
+
+    fn with_link(server_dir: PathBuf, link: Arc<dyn SidecarLink>, timing: Timing) -> Self {
+        let roots = load_persisted_roots(&server_dir);
+        let cache = CatalogCache::new(snapshot::load(&server_dir, &roots));
+        Self {
+            server_dir,
+            link,
+            cache: Mutex::new(cache),
+            tracker: Mutex::new(LoadTracker::new()),
+            changed: Condvar::new(),
+            pending: Mutex::new(HashMap::new()),
+            roots: Mutex::new(roots),
+            server_boot_id: uuid::Uuid::new_v4().to_string(),
+            log: HostLog::new(),
+            timing,
+        }
     }
 
     /// Handles public `plugins` RPC actions.
@@ -324,8 +383,8 @@ impl PluginsRegistry {
             .unwrap_or_default();
         match action {
             "catalog" => {
-                self.ensure_catalog_fresh()?;
-                Ok(self.cached_catalog()?)
+                self.refresh(Wait::Cached, false)?;
+                Ok(self.cached_catalog())
             }
             "registerRoots" => {
                 self.register_roots(payload)?;
@@ -334,7 +393,9 @@ impl PluginsRegistry {
             "readAsset" => self.read_asset(payload),
             "usageLimits" => self.usage_limits(payload),
             "reload" => {
-                self.reload()?;
+                // An explicit reload (config changed, plugin installed, gateway
+                // restarted) needs a load sent after it arrived.
+                self.refresh(Wait::Current, true)?;
                 Ok(json!({ "ok": true }))
             }
             other => Err(PluginsError::InvalidRequest(format!(
@@ -350,12 +411,12 @@ impl PluginsRegistry {
         &self.server_boot_id
     }
 
-    fn cached_catalog(&self) -> Result<Value, PluginsError> {
-        Ok(self
-            .catalog
-            .lock()
-            .map_err(|_| PluginsError::LockPoisoned)?
-            .clone())
+    fn cached_catalog(&self) -> Value {
+        lock(&self.cache).catalog.clone()
+    }
+
+    fn has_catalog(&self) -> bool {
+        lock(&self.cache).source != CacheSource::Empty
     }
 
     /// Handles server-only plugin RPC actions whose payloads must never cross
@@ -375,12 +436,8 @@ impl PluginsRegistry {
             .and_then(Value::as_str)
             .ok_or_else(|| PluginsError::InvalidRequest("missing agentId".to_string()))?;
         let plugin_id = payload.get("pluginId").and_then(Value::as_str);
-        self.ensure_catalog_fresh()?;
-        let watchers = self
-            .watchers
-            .lock()
-            .map_err(|_| PluginsError::LockPoisoned)?;
-        let watcher = resolve_watcher(&watchers, agent_id, plugin_id);
+        self.refresh(Wait::Cached, false)?;
+        let watcher = resolve_watcher(&lock(&self.cache).watchers, agent_id, plugin_id);
         serde_json::to_value(watcher)
             .map_err(|error| PluginsError::Operation(format!("serialize watcher: {error}")))
     }
@@ -390,130 +447,312 @@ impl PluginsRegistry {
             .get("roots")
             .and_then(|value| serde_json::from_value(value.clone()).ok())
             .unwrap_or_default();
-        let _reload = self
-            .reload_lock
-            .lock()
-            .map_err(|_| PluginsError::LockPoisoned)?;
-        if *self.roots.lock().map_err(|_| PluginsError::LockPoisoned)? == roots {
-            return Ok(());
+        {
+            let mut current = lock(&self.roots);
+            if *current == roots {
+                return Ok(());
+            }
+            persist_roots(&self.server_dir, &roots);
+            *current = roots;
         }
-        persist_roots(&self.server_dir, &roots);
-        (*self.roots.lock().map_err(|_| PluginsError::LockPoisoned)?).clone_from(&roots);
-        self.reload_locked()
+        self.refresh(Wait::Current, false)
     }
 
     /// Adds one project root when absent. Headless session launches call this
-    /// concurrently, so root update and catalog reload share one critical
-    /// section: one launch reloads while followers wait for that catalog.
+    /// concurrently; every launch that needs the same roots shares one load.
     pub fn ensure_root(&self, root: &str) -> Result<(), PluginsError> {
-        let _reload = self
-            .reload_lock
-            .lock()
-            .map_err(|_| PluginsError::LockPoisoned)?;
-        let roots = {
-            let mut roots = self.roots.lock().map_err(|_| PluginsError::LockPoisoned)?;
+        {
+            let mut roots = lock(&self.roots);
             if roots.iter().any(|existing| existing == root) {
                 return Ok(());
             }
             roots.push(root.to_string());
-            roots.clone()
-        };
-        persist_roots(&self.server_dir, &roots);
-        self.reload_locked()
-    }
-
-    /// Re-sends `load` with the current roots and freshly read gateway
-    /// credentials (e.g. after the gateway starts and writes its discovery
-    /// file, so dynamic model providers can finally resolve).
-    fn reload(&self) -> Result<(), PluginsError> {
-        let _reload = self
-            .reload_lock
-            .lock()
-            .map_err(|_| PluginsError::LockPoisoned)?;
-        self.reload_locked()
-    }
-
-    fn reload_locked(&self) -> Result<(), PluginsError> {
-        let roots = self
-            .roots
-            .lock()
-            .map_err(|_| PluginsError::LockPoisoned)?
-            .clone();
-        let (revision, changed) = &*self.publish_revision;
-        let previous = *revision.lock().map_err(|_| PluginsError::LockPoisoned)?;
-        let state = self.send_load(&roots)?;
-        self.loaded_generation
-            .store(self.sidecar.generation(), Ordering::SeqCst);
-        let (revision, timeout) = changed
-            .wait_timeout_while(
-                revision.lock().map_err(|_| PluginsError::LockPoisoned)?,
-                LOAD_TIMEOUT,
-                |revision| *revision == previous,
-            )
-            .map_err(|_| PluginsError::LockPoisoned)?;
-        if timeout.timed_out() && *revision == previous {
-            return Err(PluginsError::Operation(
-                "timed out waiting for plugin catalog".to_string(),
-            ));
+            persist_roots(&self.server_dir, &roots);
         }
-        *self
-            .load_state
-            .lock()
-            .map_err(|_| PluginsError::LockPoisoned)? = state;
-        Ok(())
+        self.refresh(Wait::Current, false)
     }
 
-    /// Starts catalog assembly on first read, and retries it once gateway
-    /// credentials appear when the first load ran without them (a credential-less
-    /// load drops every agent whose model provider needs the gateway).
-    fn ensure_catalog_fresh(&self) -> Result<(), PluginsError> {
-        let _reload = self
-            .reload_lock
-            .lock()
-            .map_err(|_| PluginsError::LockPoisoned)?;
-        // Respawn a crashed child now, so its generation is current below.
-        self.sidecar.ensure_running()?;
-        match self.current_load_state()? {
-            LoadState::StartedWithGateway => Ok(()),
-            LoadState::StartedWithoutGateway if self.gateway_credentials().is_none() => Ok(()),
-            LoadState::NotStarted | LoadState::StartedWithoutGateway => self.reload_locked(),
-        }
-    }
-
-    /// `load_state`, or `NotStarted` when the sidecar has respawned since.
-    fn current_load_state(&self) -> Result<LoadState, PluginsError> {
-        if self.loaded_generation.load(Ordering::SeqCst) != self.sidecar.generation() {
-            return Ok(LoadState::NotStarted);
-        }
-        Ok(*self
-            .load_state
-            .lock()
-            .map_err(|_| PluginsError::LockPoisoned)?)
-    }
-
-    fn send_load(&self, roots: &[String]) -> Result<LoadState, PluginsError> {
-        let credentials = self.gateway_credentials();
-        let state = if credentials.is_some() {
-            LoadState::StartedWithGateway
+    /// Makes sure a load for the current input (live child, roots, gateway
+    /// credentials) is settled or under way, then waits as `wait` allows.
+    /// `force` demands a load sent after this call (an explicit reload).
+    ///
+    /// Never sends a second load for an input already in flight, and never
+    /// retries a failed load before its backoff elapses.
+    fn refresh(&self, wait: Wait, force: bool) -> Result<(), PluginsError> {
+        let min_id = if force {
+            lock(&self.tracker).upcoming_id()
         } else {
-            LoadState::StartedWithoutGateway
+            0
         };
-        let (gateway_url, gateway_token) = credentials.unwrap_or_default();
-        self.sidecar.send(&json!({
+        let deadline = Instant::now() + self.timing.load_wait;
+        loop {
+            let now = Instant::now();
+            self.reset_if_stalled(now);
+            let generation = self.link.ensure_running();
+            let desired = generation
+                .as_ref()
+                .ok()
+                .map(|generation| self.desired_key(*generation));
+            let mut tracker = lock(&self.tracker);
+            let mut wake_at = deadline;
+            if let Some(desired) = &desired {
+                match tracker.next(desired, min_id, now) {
+                    Next::Fresh => return Ok(()),
+                    Next::Start(id) => {
+                        drop(tracker);
+                        self.send_load(id, desired);
+                        continue;
+                    }
+                    Next::Refresh(id) => {
+                        drop(tracker);
+                        self.send_load(id, desired);
+                        return Ok(());
+                    }
+                    Next::InFlight => {}
+                    Next::Backoff(at) => wake_at = wake_at.min(at),
+                }
+                if wait == Wait::Sent && tracker.has_load_on(desired.generation) {
+                    return Ok(());
+                }
+            } else {
+                wake_at = wake_at.min(now + SIDECAR_RETRY_POLL);
+            }
+            if wait == Wait::Cached && self.has_catalog() {
+                return Ok(());
+            }
+            if now >= deadline {
+                let reason = generation
+                    .err()
+                    .map(|error| error.to_string())
+                    .or_else(|| tracker.last_error().map(ToString::to_string));
+                drop(tracker);
+                return self.timed_out(wait, reason);
+            }
+            let epoch = tracker.epoch();
+            let timeout = wake_at
+                .saturating_duration_since(now)
+                .max(Duration::from_millis(1));
+            drop(
+                self.changed
+                    .wait_timeout_while(tracker, timeout, |tracker| tracker.epoch() == epoch)
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+        }
+    }
+
+    /// A caller's wait ran out: serve the cached catalog when there is one,
+    /// else report why there is none. The load keeps running either way.
+    fn timed_out(&self, wait: Wait, reason: Option<String>) -> Result<(), PluginsError> {
+        if wait != Wait::Sent && self.has_catalog() {
+            self.log.log(
+                "plugin catalog load still running; serving the cached catalog until it publishes",
+            );
+            return Ok(());
+        }
+        let detail = reason
+            .map(|reason| format!(" ({reason})"))
+            .unwrap_or_default();
+        Err(PluginsError::Operation(format!(
+            "timed out waiting for plugin catalog{detail}"
+        )))
+    }
+
+    /// Kills a child whose load has published nothing for too long, so the
+    /// next attempt (after backoff) runs on a fresh one.
+    fn reset_if_stalled(&self, now: Instant) {
+        let stalled = lock(&self.tracker).take_stalled(self.timing.load_stall, now);
+        if let Some(generation) = stalled {
+            self.changed.notify_all();
+            self.log
+                .log("plugin catalog load stalled; restarting the plugins sidecar");
+            self.link.reset(generation);
+            self.fail_pending(generation, "plugins sidecar was restarted after a stall");
+        }
+    }
+
+    fn desired_key(&self, generation: u64) -> LoadKey {
+        LoadKey {
+            generation,
+            roots: lock(&self.roots).clone(),
+            gateway: self.gateway_credentials(),
+        }
+    }
+
+    fn send_load(&self, id: u64, key: &LoadKey) {
+        let (gateway_url, gateway_token) = key.gateway.clone().unwrap_or_default();
+        let result = self.link.send(&json!({
             "type": "load",
-            "roots": roots,
+            "loadId": id,
+            "roots": key.roots,
             "gatewayUrl": gateway_url,
             "gatewayToken": gateway_token,
             "stateDir": self.server_dir,
             "serverBootId": self.server_boot_id,
-        }))?;
-        Ok(state)
+            "catalogSnapshotPath": snapshot::snapshot_path(&self.server_dir),
+        }));
+        {
+            let mut tracker = lock(&self.tracker);
+            match &result {
+                Ok(generation) => tracker.retarget(id, *generation),
+                Err(error) => {
+                    tracker.load_failed(Some(id), error.to_string(), Instant::now());
+                }
+            }
+        }
+        self.changed.notify_all();
+        if let Err(error) = result {
+            self.log
+                .log(&format!("plugin catalog load could not be sent: {error}"));
+        }
+    }
+
+    /// Applies one sidecar event or exit notice.
+    fn handle_incoming(&self, incoming: Incoming) {
+        match incoming {
+            Incoming::Event { generation, event } => self.handle_event(generation, event),
+            Incoming::Exited { generation } => {
+                self.link.reset(generation);
+                self.fail_pending(generation, "plugins sidecar exited");
+                let lost = lock(&self.tracker).child_exited(generation, Instant::now());
+                self.changed.notify_all();
+                if lost {
+                    self.log
+                        .log("plugins sidecar exited during a catalog load; retrying with backoff");
+                }
+            }
+        }
+    }
+
+    fn handle_event(&self, generation: u64, event: SidecarEvent) {
+        match event {
+            SidecarEvent::Catalog {
+                load_id,
+                catalog,
+                assets,
+                watchers,
+                failures,
+            } => {
+                self.store_catalog(Snapshot::new(catalog, assets, watchers));
+                lock(&self.tracker).published(load_id, generation, failures, Instant::now());
+                self.changed.notify_all();
+            }
+            SidecarEvent::LoadFailed { load_id, error } => {
+                let error = error.unwrap_or_else(|| "unknown error".to_string());
+                self.log
+                    .log(&format!("pragma-plugins: catalog load failed: {error}"));
+                lock(&self.tracker).load_failed(load_id, error, Instant::now());
+                self.changed.notify_all();
+            }
+            SidecarEvent::Error { error } => {
+                self.log.log(&format!(
+                    "pragma-plugins sidecar error: {}",
+                    error.unwrap_or_default()
+                ));
+            }
+            SidecarEvent::Log { plugin_id, message } => {
+                if let Some(message) = message {
+                    match plugin_id {
+                        Some(plugin_id) => self
+                            .log
+                            .log(&format!("pragma-plugins [{plugin_id}]: {message}")),
+                        None => self.log.log(&format!("pragma-plugins: {message}")),
+                    }
+                }
+            }
+            SidecarEvent::UsageLimits {
+                request_id,
+                providers,
+                error,
+            } => {
+                let result = error.map_or_else(|| Ok(providers.unwrap_or_else(|| json!([]))), Err);
+                self.complete_pending(&request_id, result);
+            }
+            SidecarEvent::AccountsResult {
+                request_id,
+                value,
+                error,
+            } => {
+                let result = error.map_or_else(|| Ok(value.unwrap_or(Value::Null)), Err);
+                self.complete_pending(&request_id, result);
+            }
+            SidecarEvent::AgentResumeResult {
+                request_id,
+                value,
+                error,
+            } => {
+                let result = error.map_or_else(
+                    || {
+                        value
+                            .map(|command| json!(command))
+                            .ok_or_else(|| "resume callback returned no command".to_string())
+                    },
+                    Err,
+                );
+                self.complete_pending(&request_id, result);
+            }
+            SidecarEvent::Ready => {}
+        }
+    }
+
+    /// Caches one publish and persists it when it differs from the last one
+    /// written, so a restarted server can serve it before its sidecar warms.
+    fn store_catalog(&self, snapshot: Snapshot) {
+        let bytes = serde_json::to_vec(&snapshot).ok();
+        let digest = bytes.as_deref().map(snapshot::digest);
+        let Snapshot {
+            catalog,
+            assets,
+            watchers,
+            ..
+        } = snapshot;
+        let unchanged = {
+            let mut cache = lock(&self.cache);
+            cache.catalog = catalog;
+            cache.assets = assets;
+            cache.watchers = watchers;
+            cache.source = CacheSource::Live;
+            digest.is_none() || cache.persisted == digest
+        };
+        let Some(bytes) = bytes.filter(|_| !unchanged) else {
+            return;
+        };
+        match snapshot::write(&self.server_dir, &bytes) {
+            Ok(()) => lock(&self.cache).persisted = digest,
+            Err(error) => self
+                .log
+                .log(&format!("failed to persist the plugin catalog: {error}")),
+        }
+    }
+
+    /// Hands a sidecar reply to the request waiting on it, if it still is.
+    fn complete_pending(&self, request_id: &str, result: Result<Value, String>) {
+        let pending = lock(&self.pending).remove(request_id);
+        if let Some(pending) = pending {
+            let _ = pending.sender.send(result);
+        }
+    }
+
+    /// Fails every request sent to the child of `generation` (or an earlier
+    /// one): its reply can no longer arrive.
+    fn fail_pending(&self, generation: u64, reason: &str) {
+        let failed: Vec<Pending> = {
+            let mut pending = lock(&self.pending);
+            let ids: Vec<String> = pending
+                .iter()
+                .filter(|(_, request)| request.generation <= generation)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.iter().filter_map(|id| pending.remove(id)).collect()
+        };
+        for request in failed {
+            let _ = request.sender.send(Err(reason.to_string()));
+        }
     }
 
     /// Reads the gateway `(url, token)` from the discovery file beside the
     /// socket, or `None` before the gateway has started. A credential-less load
-    /// still resolves agents with static models; [`Self::ensure_catalog_fresh`]
-    /// retries once credentials appear so gateway-dependent agents recover.
+    /// still resolves agents with static models; [`Self::refresh`] reloads once
+    /// credentials appear (or change) so gateway-dependent agents recover.
     fn gateway_credentials(&self) -> Option<(String, String)> {
         let path = self
             .server_dir
@@ -538,10 +777,8 @@ impl PluginsRegistry {
                 "invalid asset hash: {hash}"
             )));
         }
-        let entry = self
+        let entry = lock(&self.cache)
             .assets
-            .lock()
-            .map_err(|_| PluginsError::LockPoisoned)?
             .get(hash)
             .cloned()
             .ok_or_else(|| PluginsError::NotFound(hash.to_string()))?;
@@ -614,41 +851,45 @@ impl PluginsRegistry {
         Ok(command)
     }
 
-    /// Sends one correlated command and waits for the sidecar's matching reply.
+    /// Sends one correlated command and waits for the sidecar's matching
+    /// reply. It needs only a load *sent* to the live child: the sidecar holds
+    /// the request until that load's plugins have imported. A child that dies
+    /// meanwhile fails the request at once instead of at its timeout.
     fn request(&self, mut command: Value, timeout: Duration) -> Result<Value, PluginsError> {
-        self.ensure_catalog_fresh()?;
+        self.refresh(Wait::Sent, false)?;
+        let generation = self.link.ensure_running()?;
         let request_id = uuid::Uuid::new_v4().to_string();
         let (sender, receiver) = mpsc::sync_channel(1);
-        self.pending
-            .lock()
-            .map_err(|_| PluginsError::LockPoisoned)?
-            .insert(request_id.clone(), sender);
+        lock(&self.pending).insert(request_id.clone(), Pending { generation, sender });
         command["requestId"] = Value::String(request_id.clone());
         let forget = || {
-            if let Ok(mut pending) = self.pending.lock() {
-                pending.remove(&request_id);
-            }
+            lock(&self.pending).remove(&request_id);
         };
-        if let Err(error) = self.sidecar.send(&command) {
-            forget();
-            return Err(error);
+        match self.link.send(&command) {
+            Ok(actual) if actual != generation => {
+                if let Some(pending) = lock(&self.pending).get_mut(&request_id) {
+                    pending.generation = actual;
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                forget();
+                return Err(error);
+            }
         }
         let result = receiver.recv_timeout(timeout).map_err(|error| {
             forget();
-            PluginsError::Operation(format!("wait for plugins sidecar: {error}"))
+            match error {
+                RecvTimeoutError::Timeout => PluginsError::Operation(format!(
+                    "wait for plugins sidecar: timed out after {}s",
+                    timeout.as_secs()
+                )),
+                RecvTimeoutError::Disconnected => {
+                    PluginsError::SidecarDisconnected("reply channel closed".to_string())
+                }
+            }
         })?;
         result.map_err(PluginsError::Operation)
-    }
-}
-
-/// Hands a sidecar reply to the request waiting on it, if it is still waiting.
-fn complete_pending(pending: &PendingRequests, request_id: &str, result: Result<Value, String>) {
-    let sender = pending
-        .lock()
-        .ok()
-        .and_then(|mut pending| pending.remove(request_id));
-    if let Some(sender) = sender {
-        let _ = sender.send(result);
     }
 }
 
@@ -704,373 +945,5 @@ fn is_lowercase_hex_sha256(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// The supervised `pragma-plugins` child, respawned lazily on send.
-struct PluginsSidecar {
-    tx: Sender<SidecarEvent>,
-    child: Mutex<Option<Child>>,
-    stdin: Mutex<Option<ChildStdin>>,
-    /// Bumped on every spawn, so callers can tell a respawned child apart.
-    generation: AtomicU64,
-}
-
-impl PluginsSidecar {
-    fn new(tx: Sender<SidecarEvent>) -> Self {
-        Self {
-            tx,
-            child: Mutex::new(None),
-            stdin: Mutex::new(None),
-            generation: AtomicU64::new(0),
-        }
-    }
-
-    fn generation(&self) -> u64 {
-        self.generation.load(Ordering::SeqCst)
-    }
-
-    fn send(&self, command: &Value) -> Result<(), PluginsError> {
-        self.ensure_running()?;
-        let result = {
-            let mut stdin = self.stdin.lock().map_err(|_| PluginsError::LockPoisoned)?;
-            let Some(stdin) = stdin.as_mut() else {
-                return Err(PluginsError::SidecarDisconnected(
-                    "plugins sidecar stdin unavailable".to_string(),
-                ));
-            };
-            writeln!(stdin, "{command}").and_then(|()| stdin.flush())
-        };
-        match result {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
-                self.reset()?;
-                Err(PluginsError::SidecarDisconnected(err.to_string()))
-            }
-            Err(err) => Err(PluginsError::Operation(format!(
-                "write sidecar command: {err}"
-            ))),
-        }
-    }
-
-    fn reset(&self) -> Result<(), PluginsError> {
-        let child = {
-            let mut child = self.child.lock().map_err(|_| PluginsError::LockPoisoned)?;
-            let child = child.take();
-            self.stdin
-                .lock()
-                .map_err(|_| PluginsError::LockPoisoned)?
-                .take();
-            child
-        };
-        if let Some(mut child) = child {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        Ok(())
-    }
-
-    fn clear_exited_child(&self) -> Result<bool, PluginsError> {
-        let mut child = self.child.lock().map_err(|_| PluginsError::LockPoisoned)?;
-        let Some(process) = child.as_mut() else {
-            return Ok(false);
-        };
-        let Some(status) = process
-            .try_wait()
-            .map_err(|err| PluginsError::Operation(format!("poll plugins sidecar: {err}")))?
-        else {
-            return Ok(false);
-        };
-        eprintln!("plugins sidecar exited: {status}");
-        child.take();
-        self.stdin
-            .lock()
-            .map_err(|_| PluginsError::LockPoisoned)?
-            .take();
-        Ok(true)
-    }
-
-    fn ensure_running(&self) -> Result<(), PluginsError> {
-        let has_child = self
-            .child
-            .lock()
-            .map_err(|_| PluginsError::LockPoisoned)?
-            .is_some();
-        if has_child && !self.clear_exited_child()? {
-            return Ok(());
-        }
-        let mut command = sidecar_command();
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command
-            .spawn()
-            .map_err(|err| PluginsError::Operation(format!("spawn plugins sidecar: {err}")))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| PluginsError::Operation("plugins sidecar stdin missing".to_string()))?;
-        if let Some(stdout) = child.stdout.take() {
-            let tx = self.tx.clone();
-            thread::spawn(move || {
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    match serde_json::from_str::<SidecarEvent>(&line) {
-                        Ok(event) => {
-                            let _ = tx.send(event);
-                        }
-                        Err(err) => {
-                            eprintln!("plugins sidecar emitted invalid JSON: {err}: {line}");
-                        }
-                    }
-                }
-            });
-        }
-        if let Some(stderr) = child.stderr.take() {
-            thread::spawn(move || {
-                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    eprintln!("plugins sidecar: {line}");
-                }
-            });
-        }
-        *self.stdin.lock().map_err(|_| PluginsError::LockPoisoned)? = Some(stdin);
-        *self.child.lock().map_err(|_| PluginsError::LockPoisoned)? = Some(child);
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-}
-
-fn sidecar_command() -> Command {
-    if cfg!(debug_assertions) {
-        let mut command = pragma_platform::process::command("bun");
-        command
-            .arg("packages/plugins-host/src/cli.ts")
-            .current_dir(workspace_root());
-        command
-    } else {
-        pragma_platform::process::command(sidecar_executable(SIDECAR_NAME))
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use std::sync::atomic::Ordering;
-
-    use serde_json::json;
-
-    use super::{
-        is_lowercase_hex_sha256, resolve_watcher, AssetEntry, PluginsRegistry, SidecarEvent,
-        WatcherSpec, PLUGIN_ROOTS_FILE,
-    };
-
-    fn watcher(plugin_id: &str, agent_id: &str, watcher_agent: &str) -> WatcherSpec {
-        WatcherSpec {
-            plugin_id: plugin_id.to_string(),
-            agent_id: agent_id.to_string(),
-            watcher_agent: watcher_agent.to_string(),
-            main_path: "/plugin.mjs".to_string(),
-            config: json!({}),
-        }
-    }
-
-    #[test]
-    fn resolves_unique_runtime_agent_watcher_for_existing_sessions() {
-        let watchers = vec![watcher(
-            "pragma.claude-code",
-            "pragma.claude-code",
-            "claude-code",
-        )];
-
-        let resolved = resolve_watcher(&watchers, "claude-code", None).expect("unique watcher");
-
-        assert_eq!(resolved.agent_id, "pragma.claude-code");
-    }
-
-    #[test]
-    fn rejects_ambiguous_runtime_agent_watcher() {
-        let watchers = vec![
-            watcher("pragma.claude-code", "pragma.claude-code", "claude-code"),
-            watcher("custom.claude-code", "custom.claude-code", "claude-code"),
-        ];
-
-        assert!(resolve_watcher(&watchers, "claude-code", None).is_none());
-        assert_eq!(
-            resolve_watcher(&watchers, "claude-code", Some("custom.claude-code"))
-                .expect("plugin disambiguates")
-                .agent_id,
-            "custom.claude-code"
-        );
-    }
-
-    #[test]
-    fn validates_lowercase_hex_sha256() {
-        assert!(is_lowercase_hex_sha256(&"a".repeat(64)));
-        assert!(is_lowercase_hex_sha256(&"0123456789abcdef".repeat(4)));
-        assert!(
-            !is_lowercase_hex_sha256(&"A".repeat(64)),
-            "uppercase rejected"
-        );
-        assert!(!is_lowercase_hex_sha256("abc"), "wrong length rejected");
-        assert!(
-            !is_lowercase_hex_sha256(&"g".repeat(64)),
-            "non-hex rejected"
-        );
-        assert!(!is_lowercase_hex_sha256("../etc/passwd"), "path rejected");
-    }
-
-    #[test]
-    fn parses_catalog_event() {
-        let event: SidecarEvent = serde_json::from_str(
-            r#"{"type":"catalog","catalog":{"agents":[]},"assets":{"abc":{"path":"/x.svg","mime":"image/svg+xml"}}}"#,
-        )
-        .expect("catalog event must parse");
-        assert!(matches!(event, SidecarEvent::Catalog { .. }));
-    }
-
-    #[test]
-    fn serves_asset_bytes_without_reading_the_file() {
-        let dir =
-            std::env::temp_dir().join(format!("pragma-plugins-asset-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create test dir");
-        let registry = PluginsRegistry::new(dir);
-        let hash = "a".repeat(64);
-        registry.assets.lock().expect("assets lock").insert(
-            hash.clone(),
-            AssetEntry {
-                // A path that never existed: an icon must still serve.
-                path: "/gone/icon.svg".to_string(),
-                mime: "image/svg+xml".to_string(),
-                base64: Some("PHN2Zy8+".to_string()),
-            },
-        );
-        let value = registry
-            .read_asset(&json!({ "hash": hash }))
-            .expect("asset must serve from carried bytes");
-        assert_eq!(
-            value.get("base64").and_then(|v| v.as_str()),
-            Some("PHN2Zy8+")
-        );
-        assert_eq!(
-            value.get("mime").and_then(|v| v.as_str()),
-            Some("image/svg+xml")
-        );
-    }
-
-    #[test]
-    fn parses_agent_resume_result() {
-        let event: SidecarEvent = serde_json::from_str(
-            r#"{"type":"agentResumeResult","requestId":"req-1","value":["claude","--resume","abc"]}"#,
-        )
-        .expect("resume result must parse");
-        match event {
-            SidecarEvent::AgentResumeResult {
-                request_id, value, ..
-            } => {
-                assert_eq!(request_id, "req-1");
-                assert_eq!(
-                    value.expect("argv"),
-                    ["claude", "--resume", "abc"],
-                    "the callback's full argv is carried verbatim"
-                );
-            }
-            other => panic!("expected agentResumeResult, got {other:?}"),
-        }
-
-        let failed: SidecarEvent = serde_json::from_str(
-            r#"{"type":"agentResumeResult","requestId":"req-2","error":"no launch.resume"}"#,
-        )
-        .expect("a resume error must parse");
-        assert!(matches!(
-            failed,
-            SidecarEvent::AgentResumeResult { error: Some(_), .. }
-        ));
-    }
-
-    #[test]
-    fn parses_usage_limits_event() {
-        let event: SidecarEvent =
-            serde_json::from_str(r#"{"type":"usageLimits","requestId":"req-1","providers":[]}"#)
-                .expect("usage limits event must parse");
-        assert!(matches!(event, SidecarEvent::UsageLimits { .. }));
-    }
-
-    #[test]
-    fn gateway_credentials_require_a_real_port_and_token() {
-        let dir =
-            std::env::temp_dir().join(format!("pragma-plugins-creds-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create test dir");
-        let registry = PluginsRegistry::new(dir.clone());
-        let discovery = dir.join(pragma_constants::CONSTANTS.gateway.discovery_file.as_str());
-        assert!(
-            registry.gateway_credentials().is_none(),
-            "missing discovery file yields no credentials"
-        );
-        std::fs::write(&discovery, r#"{"port":0,"token":""}"#).expect("write discovery");
-        assert!(
-            registry.gateway_credentials().is_none(),
-            "zero port / empty token yields no credentials"
-        );
-        std::fs::write(&discovery, r#"{"port":4242,"token":"abc"}"#).expect("write discovery");
-        assert_eq!(
-            registry.gateway_credentials(),
-            Some(("http://127.0.0.1:4242".to_string(), "abc".to_string()))
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn caches_empty_catalog_before_any_publish() {
-        let dir = std::env::temp_dir().join(format!("pragma-plugins-test-{}", std::process::id()));
-        let registry = PluginsRegistry::new(dir);
-        let catalog = registry.cached_catalog().expect("cached catalog");
-        assert_eq!(catalog, serde_json::json!({ "agents": [] }));
-    }
-
-    #[test]
-    fn ensuring_persisted_root_does_not_start_catalog_reload() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            dir.path().join(PLUGIN_ROOTS_FILE),
-            serde_json::to_vec(&vec!["/project"]).expect("serialize roots"),
-        )
-        .expect("write roots");
-        let registry = PluginsRegistry::new(dir.path().to_path_buf());
-
-        registry.ensure_root("/project").expect("existing root");
-
-        assert_eq!(
-            *registry.load_state.lock().expect("load state"),
-            super::LoadState::NotStarted,
-            "idempotent registration must not reload the plugin sidecar"
-        );
-    }
-
-    #[test]
-    fn respawned_sidecar_needs_a_fresh_load() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let registry = PluginsRegistry::new(dir.path().to_path_buf());
-        *registry.load_state.lock().expect("load state") = super::LoadState::StartedWithGateway;
-        registry.loaded_generation.store(1, Ordering::SeqCst);
-        registry.sidecar.generation.store(1, Ordering::SeqCst);
-        assert_eq!(
-            registry.current_load_state().expect("state"),
-            super::LoadState::StartedWithGateway
-        );
-
-        registry.sidecar.generation.store(2, Ordering::SeqCst);
-
-        assert_eq!(
-            registry.current_load_state().expect("state"),
-            super::LoadState::NotStarted,
-            "a respawned child has loaded no plugins"
-        );
-    }
-
-    #[test]
-    fn read_asset_rejects_a_bad_hash() {
-        let dir = std::env::temp_dir().join(format!("pragma-plugins-test-{}", std::process::id()));
-        let registry = PluginsRegistry::new(dir);
-        let result = registry.handle_rpc(&serde_json::json!({
-            "action": "readAsset",
-            "hash": "../../etc/passwd",
-        }));
-        assert!(result.is_err());
-    }
-}
+mod tests;

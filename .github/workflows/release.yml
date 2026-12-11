@@ -85,9 +85,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev libxdo-dev libgtk-3-dev libpipewire-0.3-dev libgbm-dev libclang-dev build-essential file
+      # setup-bun's cache key ignores the architecture, so an arm64 runner
+      # restores the x64 Windows entry and then finds no bun.exe. The
+      # download takes about a second; skip the cache.
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
+          no-cache: true
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.96.0
