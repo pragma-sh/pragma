@@ -1,6 +1,6 @@
 {
   "name": "pragma",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "Reports Antigravity CLI agent status (running / done / attention) to Pragma automatically.",
   "author": {
     "name": "Pragma",
