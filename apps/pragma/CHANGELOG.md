@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.9.0](https://github.com/pragma-sh/pragma/compare/pragma-v1.8.0...pragma-v1.9.0) (2026-12-11)
+
+
+### Bug Fixes
+
+* **pragma-server:** stop the host server crashing and recover from failed sidecars ([14d21ec](https://github.com/pragma-sh/pragma/commit/14d21ecabc2b4fabed06f07e1aba968cda869671))
+* **pragma-server:** stop the host server crashing and recover from failed sidecars ([4883289](https://github.com/pragma-sh/pragma/commit/48832893f60ae80c6c47438c4b80d0db4bd7534c))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @pragma-sh/constants bumped to 1.9.0
+    * @pragma-sh/plugin bumped to 1.9.0
+    * @pragma-sh/scratchpad bumped to 1.9.0
+    * @pragma-sh/scratchpad-viewer bumped to 1.9.0
+    * @pragma-sh/sdk bumped to 1.9.0
+
 ## [1.8.0](https://github.com/pragma-sh/pragma/compare/pragma-v1.7.0...pragma-v1.8.0) (2026-11-28)
 
 

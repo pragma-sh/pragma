@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.3.6](https://github.com/pragma-sh/pragma/compare/codex-plugin-v1.3.5...codex-plugin-v1.3.6) (2026-12-11)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * devDependencies
+    * @pragma-sh/plugin bumped to 1.9.0
+    * @pragma-sh/watcher-kit bumped to 1.9.0
+
 ## [1.3.5](https://github.com/pragma-sh/pragma/compare/codex-plugin-v1.3.4...codex-plugin-v1.3.5) (2026-11-28)
 
 
