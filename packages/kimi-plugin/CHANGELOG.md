@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.2.7](https://github.com/pragma-sh/pragma/compare/kimi-plugin-v1.2.6...kimi-plugin-v1.2.7) (2026-12-12)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * devDependencies
+    * @pragma-sh/plugin bumped to 1.10.0
+    * @pragma-sh/watcher-kit bumped to 1.10.0
+
 ## [1.2.6](https://github.com/pragma-sh/pragma/compare/kimi-plugin-v1.2.5...kimi-plugin-v1.2.6) (2026-12-11)
 
 
