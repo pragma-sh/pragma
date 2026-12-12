@@ -4,9 +4,9 @@
   "plugins": [
     {
       "package": "@pragma-sh/antigravity-plugin",
-      "version": "1.1.1",
-      "tarball": "https://registry.npmjs.org/@pragma-sh/antigravity-plugin/-/antigravity-plugin-1.1.1.tgz",
-      "integrity": "sha512-Cse1ujc3mll2aD96cl21wFk+rHuCR1hmmgTLnJFLfvwQ6pHXZiVLt635w0mUiWVMWEYSs91XcxOoiNGjnpKGzQ==",
+      "version": "1.1.2",
+      "tarball": "https://registry.npmjs.org/@pragma-sh/antigravity-plugin/-/antigravity-plugin-1.1.2.tgz",
+      "integrity": "sha512-xsZhPTs1dkUOZ8ainkpoK2Vxyc77l2FBadSyIv2tQIpDGOUM4N4BYXORhWLHegdq9Jj05od9LuaV7Kk1+f22Bg==",
       "manifestSha256": "be3de98fc599417de391910a3447119aea374ac4d98fd36bcb4ec10e0bc50e9e",
       "manifest": {
         "$schema": "https://raw.githubusercontent.com/pragma-sh/pragma/main/packages/plugin-registry/pragma-plugin.schema.json",
@@ -29,9 +29,9 @@
     },
     {
       "package": "@pragma-sh/claude-code-plugin",
-      "version": "1.2.5",
-      "tarball": "https://registry.npmjs.org/@pragma-sh/claude-code-plugin/-/claude-code-plugin-1.2.5.tgz",
-      "integrity": "sha512-aqJmGqnzy8XTlhcP6t9+AFCr1uyZQKt9b/zz1fiI9H7DHlRrPOWPujSU6vZlvuW+hJ55ogCujrza5/XE2jDnPQ==",
+      "version": "1.2.6",
+      "tarball": "https://registry.npmjs.org/@pragma-sh/claude-code-plugin/-/claude-code-plugin-1.2.6.tgz",
+      "integrity": "sha512-IcswdqvEHUNiDMisJzLBb1f4PSempgNC+6GsG8fyozHD6p2/5uNVx1DOBNDQiwbFjIxYAv5xPuueTq+ooFJ8pQ==",
       "manifestSha256": "89f221514d6481b03cd6163078e8a0a3188538960dde16e1d7d260efb6ef2f62",
       "manifest": {
         "$schema": "https://raw.githubusercontent.com/pragma-sh/pragma/main/packages/plugin-registry/pragma-plugin.schema.json",
@@ -54,9 +54,9 @@
     },
     {
       "package": "@pragma-sh/codex-plugin",
-      "version": "1.3.5",
-      "tarball": "https://registry.npmjs.org/@pragma-sh/codex-plugin/-/codex-plugin-1.3.5.tgz",
-      "integrity": "sha512-hwOH0Vpp7BCI1XQmzToQRWihdmOSg3br8LdfcJNOIDXpr4b+rJvFrMc0CLTQ0QxKTfnFpB6JG1dqYFWuwdCK+Q==",
+      "version": "1.3.6",
+      "tarball": "https://registry.npmjs.org/@pragma-sh/codex-plugin/-/codex-plugin-1.3.6.tgz",
+      "integrity": "sha512-WUSEHlDPlL+xXn3HhIVRDH2PhV7izVpxkHViDJCpsjzZmJjTz46B0wyti7IuktQcvChXel7ilHD7xb0G4pif0A==",
       "manifestSha256": "2bec896be1dbbbadbd88da08b08d9ae1b19f32a314932529df20c4218c03ce7a",
       "manifest": {
         "$schema": "https://raw.githubusercontent.com/pragma-sh/pragma/main/packages/plugin-registry/pragma-plugin.schema.json",
@@ -79,9 +79,9 @@
     },
     {
       "package": "@pragma-sh/cursor-plugin",
-      "version": "1.2.5",
-      "tarball": "https://registry.npmjs.org/@pragma-sh/cursor-plugin/-/cursor-plugin-1.2.5.tgz",
-      "integrity": "sha512-vrtPIIhPMqSpQnrTmjPTb3uR4VrikknFzJqX+5hKabVc76y1x0DRBsmIZ1rN32S+uDsEzA7owA5Yv0VGzGh+3Q==",
+      "version": "1.2.6",
+      "tarball": "https://registry.npmjs.org/@pragma-sh/cursor-plugin/-/cursor-plugin-1.2.6.tgz",
+      "integrity": "sha512-/DZsxl9mwjjRnAyRc9OjbSFP8ZMqJjF5Ti4teyde9CRIoYhzoiXDQpi4GZQws9sst8IZpCKQ7H46OIvJ2pg4UQ==",
       "manifestSha256": "6b7d04e6f8caaa658043ed7426f70722f6669bc2653177a9be0c6c56b0e1e010",
       "manifest": {
         "$schema": "https://raw.githubusercontent.com/pragma-sh/pragma/main/packages/plugin-registry/pragma-plugin.schema.json",
@@ -104,9 +104,9 @@
     },
     {
       "package": "@pragma-sh/grok-plugin",
-      "version": "1.2.5",
-      "tarball": "https://registry.npmjs.org/@pragma-sh/grok-plugin/-/grok-plugin-1.2.5.tgz",
-      "integrity": "sha512-Vhm2fBXVFjky/YYnn3MKntD8jJkE1uxv9w7l1Si800h7RAcP4nkV2QKw0cBlflSKbDRXIeJtwEJ2NxuvhVO18g==",
+      "version": "1.2.6",
+      "tarball": "https://registry.npmjs.org/@pragma-sh/grok-plugin/-/grok-plugin-1.2.6.tgz",
+      "integrity": "sha512-tytGRucAjckuPWwz24jd96vY5tmhB9a0roj4AQRxu3eF5S0PfGZbKP0L++M8ezLaIZWKSvcvF2IDVwMzM9dLfQ==",
       "manifestSha256": "55ebf5919409c74f94b341b765351945bfe529f1091396ba4f18f6cebd1c59a3",
       "manifest": {
         "$schema": "https://raw.githubusercontent.com/pragma-sh/pragma/main/packages/plugin-registry/pragma-plugin.schema.json",
@@ -129,9 +129,9 @@
     },
     {
       "package": "@pragma-sh/github-copilot-cli-plugin",
-      "version": "1.2.5",
-      "tarball": "https://registry.npmjs.org/@pragma-sh/github-copilot-cli-plugin/-/github-copilot-cli-plugin-1.2.5.tgz",
-      "integrity": "sha512-J6B0gBH6u6BqY3/wgaidkZcyy4bTBV3VPa6maAPxbONweMLsIES2mrK9SjFDzjABkg877FsAb5aPW1gIkYtlmw==",
+      "version": "1.2.6",
+      "tarball": "https://registry.npmjs.org/@pragma-sh/github-copilot-cli-plugin/-/github-copilot-cli-plugin-1.2.6.tgz",
+      "integrity": "sha512-/5QNRZt188Agwk5E0yxk/LgO0XMHzphsbGl+c0wp9JRTDejzZgKoy3osTuAhMr7gV0d7pnQtqnLwc2ZVwfM21g==",
       "manifestSha256": "ce5f64049b99f0a008ba0827f62032e62d25d1f890876032c301764e9ff37f86",
       "manifest": {
         "$schema": "https://raw.githubusercontent.com/pragma-sh/pragma/main/packages/plugin-registry/pragma-plugin.schema.json",
@@ -154,9 +154,9 @@
     },
     {
       "package": "@pragma-sh/junie-plugin",
-      "version": "1.2.5",
-      "tarball": "https://registry.npmjs.org/@pragma-sh/junie-plugin/-/junie-plugin-1.2.5.tgz",
-      "integrity": "sha512-93gT+NQ9/3LSLlSnvrLFwQbqKCjtkdw1BPzimj//GOJrvbWCK+vORLEcbzSvQaerp3MC3Z7nULGwpxxzTxWuRQ==",
+      "version": "1.2.6",
+      "tarball": "https://registry.npmjs.org/@pragma-sh/junie-plugin/-/junie-plugin-1.2.6.tgz",
+      "integrity": "sha512-9XdPG1HTqocZxfm1F+I76Qbl+xbgtgW042pK9TTxRk+Z8TObTJudE7HdZtc5QC++hnDpTPjWHUPNqdWyALpOdA==",
       "manifestSha256": "7bd16c7fe07595ea5fb8d5ed3fcba00bbe65094e551b99be63ddd79728d852f4",
       "manifest": {
         "$schema": "https://raw.githubusercontent.com/pragma-sh/pragma/main/packages/plugin-registry/pragma-plugin.schema.json",
@@ -179,9 +179,9 @@
     },
     {
       "package": "@pragma-sh/kimi-plugin",
-      "version": "1.2.5",
-      "tarball": "https://registry.npmjs.org/@pragma-sh/kimi-plugin/-/kimi-plugin-1.2.5.tgz",
-      "integrity": "sha512-Owc6BxTu++KfiVoGkR88BRZVKFqtYBZ1qby5YY54za3zSqtj6gC9OjQkDZ0g6FM4Qd8Amdg8+Jx3uvaiNmAf0w==",
+      "version": "1.2.6",
+      "tarball": "https://registry.npmjs.org/@pragma-sh/kimi-plugin/-/kimi-plugin-1.2.6.tgz",
+      "integrity": "sha512-oJd39Ka9TMPVoxj3Yek6ykRnlof56Nybh34b9IU3IJIIZYvGP6i1gnuhhRydMUWSYdkfliBXbnBWSyQbGD9uRw==",
       "manifestSha256": "1e842b3017200efc75be5008bc9f61d9313687a94f57db0c85cf84d867e5c2e5",
       "manifest": {
         "$schema": "https://raw.githubusercontent.com/pragma-sh/pragma/main/packages/plugin-registry/pragma-plugin.schema.json",
@@ -204,9 +204,9 @@
     },
     {
       "package": "@pragma-sh/omp-plugin",
-      "version": "1.1.1",
-      "tarball": "https://registry.npmjs.org/@pragma-sh/omp-plugin/-/omp-plugin-1.1.1.tgz",
-      "integrity": "sha512-9mDce8cEiuGK/bz4Ik4hOxCTKYRRJs2emkGgaJBBNLazNi8DBhaZtU6zLofsOBXVwDWLYLGx7iNIEvkg4HxCgw==",
+      "version": "1.1.2",
+      "tarball": "https://registry.npmjs.org/@pragma-sh/omp-plugin/-/omp-plugin-1.1.2.tgz",
+      "integrity": "sha512-mybJuoAu05Sjr1DyZbOGySXarh2o1sJ3CEQNuvVTHKBNIy7GVg/kWAwaE8+PbtWuo0pYWvdSNmEFax4JIGbs1g==",
       "manifestSha256": "5cbb1ee30c112c8293c32559813506ac4bd41e2bb2c9c2fafaed5e56942dabbe",
       "manifest": {
         "$schema": "https://raw.githubusercontent.com/pragma-sh/pragma/main/packages/plugin-registry/pragma-plugin.schema.json",
@@ -229,9 +229,9 @@
     },
     {
       "package": "@pragma-sh/opencode-plugin",
-      "version": "1.3.0",
-      "tarball": "https://registry.npmjs.org/@pragma-sh/opencode-plugin/-/opencode-plugin-1.3.0.tgz",
-      "integrity": "sha512-LC7uNy3puQLir7BWxZQoOjwM+Ho78K3m4jc6TqHHWye6gIbpSh3QAHcrz78hDfT6/4SJwbC7bv5sNaMJZr6VwA==",
+      "version": "1.3.1",
+      "tarball": "https://registry.npmjs.org/@pragma-sh/opencode-plugin/-/opencode-plugin-1.3.1.tgz",
+      "integrity": "sha512-B1akYflQRzZv4g0IuYOC+x3GKJUaY5g+jv80ftIDed8MmAJlRksHT1uwI6gN/bccOoBFFEOgFDQPig56f8ooFg==",
       "manifestSha256": "eb123b67f443f0d3c5acae29a723146861aef0edc65f3c2d81509ec20a0adfb0",
       "manifest": {
         "$schema": "https://raw.githubusercontent.com/pragma-sh/pragma/main/packages/plugin-registry/pragma-plugin.schema.json",
@@ -254,9 +254,9 @@
     },
     {
       "package": "@pragma-sh/pi-plugin",
-      "version": "1.3.3",
-      "tarball": "https://registry.npmjs.org/@pragma-sh/pi-plugin/-/pi-plugin-1.3.3.tgz",
-      "integrity": "sha512-gCgc0OxIkaMpHMZ9Ep6/2ozWDMvuPqau47qA4HR+Ts0t0aRVL64cVfgwPJkLhx0y+FuY0Jlunl8m8xhhMmiz6Q==",
+      "version": "1.3.4",
+      "tarball": "https://registry.npmjs.org/@pragma-sh/pi-plugin/-/pi-plugin-1.3.4.tgz",
+      "integrity": "sha512-nlDg3ZOF+O5/KrLxQue0G/YuDVBWzZ1rklLxjIyASCdKE3rdfnZyMk/lcikmdDIGGV1i3s5jcSMvzlGeQq+7VA==",
       "manifestSha256": "a968909a2ce219050a7a034ad926a3ad90286844e1bf72c2a7a42220dc206579",
       "manifest": {
         "$schema": "https://raw.githubusercontent.com/pragma-sh/pragma/main/packages/plugin-registry/pragma-plugin.schema.json",
@@ -279,9 +279,9 @@
     },
     {
       "package": "@pragma-sh/prime-agent-plugin",
-      "version": "1.2.5",
-      "tarball": "https://registry.npmjs.org/@pragma-sh/prime-agent-plugin/-/prime-agent-plugin-1.2.5.tgz",
-      "integrity": "sha512-pEU+P8ApjcoU11McU1v2+jhcwKpQH3Wm0Bhkl3Hnk3mqbzjU7QcYbRVpz1jqw6kgqDKw3WO10l2uevmtM8ghXQ==",
+      "version": "1.2.6",
+      "tarball": "https://registry.npmjs.org/@pragma-sh/prime-agent-plugin/-/prime-agent-plugin-1.2.6.tgz",
+      "integrity": "sha512-wPf/uFp9fRhV5O74vRhTRZ0qGJqPqFgBg27U4mEQFMMiPFLejc7wSkzo+jU4wbl9WoRzeKzFFjjwXN3jWgRYlQ==",
       "manifestSha256": "12c82fcd3213d2b95bc2d9cbd03b739c77992e32f5db3e046a16256af6f2f71d",
       "manifest": {
         "$schema": "https://raw.githubusercontent.com/pragma-sh/pragma/main/packages/plugin-registry/pragma-plugin.schema.json",
