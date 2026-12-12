@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.10.0](https://github.com/pragma-sh/pragma/compare/pragma-v1.9.0...pragma-v1.10.0) (2026-12-12)
+
+
+### Miscellaneous Chores
+
+* **pragma:** Synchronize desktop versions
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @pragma-sh/constants bumped to 1.10.0
+    * @pragma-sh/plugin bumped to 1.10.0
+    * @pragma-sh/scratchpad bumped to 1.10.0
+    * @pragma-sh/scratchpad-viewer bumped to 1.10.0
+    * @pragma-sh/sdk bumped to 1.10.0
+
 ## [1.9.0](https://github.com/pragma-sh/pragma/compare/pragma-v1.8.0...pragma-v1.9.0) (2026-12-11)
 
 

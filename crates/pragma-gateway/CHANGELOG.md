@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.10.0](https://github.com/pragma-sh/pragma/compare/pragma-gateway-v1.9.0...pragma-gateway-v1.10.0) (2026-12-12)
+
+
+### Miscellaneous Chores
+
+* **pragma-gateway:** Synchronize desktop versions
+
 ## [1.9.0](https://github.com/pragma-sh/pragma/compare/pragma-gateway-v1.8.0...pragma-gateway-v1.9.0) (2026-12-11)
 
 
