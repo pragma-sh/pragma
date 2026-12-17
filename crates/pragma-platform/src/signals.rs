@@ -5,11 +5,23 @@
 //! terminate lets the process record *that* it was asked to stop (and by which
 //! signal) before it exits, so "killed" and "crashed" can be told apart.
 //!
-//! **Unix** watches `SIGTERM`, `SIGINT`, and `SIGHUP` through `signal-hook`'s
-//! self-pipe iterator, so the callback runs on an ordinary thread rather than
-//! inside a signal handler and may log, take locks, and exit. Handlers are
+//! **Unix** watches `SIGTERM`, `SIGINT`, and `SIGHUP` through `signal-hook`:
+//! the signal handler records which signal arrived in an atomic and writes a
+//! byte to a self-pipe, and an ordinary thread blocked on that pipe runs the
+//! callback, which may therefore log, take locks, and exit. Handlers are
 //! reset across `exec`, so children (PTY shells, sidecars) keep the default
 //! dispositions. `SIGKILL` cannot be observed by anyone.
+//!
+//! **The pipe is only a wake-up, never the source of truth, and a failed read
+//! is never fatal.** `signal-hook`'s own `Signals` iterator panics on any read
+//! error, and macOS produces one out of thin air: when some process inspects
+//! (`proc_pidfdinfo`, i.e. `lsof`, Activity Monitor, a port scan) a child's
+//! inherited copy of the socket at the instant the child's `exec` closes it,
+//! the parent's blocked `read` returns `EBADF` although its descriptor is
+//! fine. Under `panic = "abort"` that took the whole server, and every
+//! session, down. The watcher here re-checks the atomic after every read,
+//! whatever it returned, and the read carries a timeout, so even a pipe that
+//! stays broken only degrades the watcher into a slow poll.
 //!
 //! **Windows** has no signals. A console process receives Ctrl-C and
 //! Ctrl-Break as console control events, which `ctrlc` turns into the same
@@ -75,23 +87,75 @@ fn install<F>(handler: F) -> io::Result<()>
 where
     F: FnOnce(TerminationSignal) + Send + 'static,
 {
-    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
-    use signal_hook::iterator::Signals;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
 
-    let mut signals = Signals::new([SIGTERM, SIGINT, SIGHUP])?;
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+
+    let pending = Arc::new(AtomicUsize::new(unix::NO_SIGNAL));
+    let (wake_rx, wake_tx) = UnixStream::pair()?;
+    wake_rx.set_read_timeout(Some(unix::RECHECK_INTERVAL))?;
+    for signal in [SIGTERM, SIGINT, SIGHUP] {
+        let value = usize::try_from(signal).map_err(io::Error::other)?;
+        signal_hook::flag::register_usize(signal, Arc::clone(&pending), value)?;
+        signal_hook::low_level::pipe::register(signal, wake_tx.try_clone()?)?;
+    }
     std::thread::Builder::new()
         .name("termination-signals".to_string())
         .spawn(move || {
-            if let Some(signal) = signals.forever().next() {
-                let signal = match signal {
-                    SIGINT => TerminationSignal::Interrupt,
-                    SIGHUP => TerminationSignal::HangUp,
-                    _ => TerminationSignal::Terminate,
-                };
-                handler(signal);
-            }
+            let signal = unix::wait_for_signal(wake_rx, &pending);
+            let signal = match i32::try_from(signal) {
+                Ok(SIGINT) => TerminationSignal::Interrupt,
+                Ok(SIGHUP) => TerminationSignal::HangUp,
+                _ => TerminationSignal::Terminate,
+            };
+            handler(signal);
         })?;
     Ok(())
+}
+
+#[cfg(unix)]
+mod unix {
+    use std::io::{ErrorKind, Read};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    /// Value of the pending-signal atomic while nothing has arrived. No signal
+    /// is numbered zero.
+    pub(super) const NO_SIGNAL: usize = 0;
+
+    /// Upper bound on how long a recorded signal can go unnoticed when its
+    /// wake-up byte is lost, and the poll period if the pipe breaks for good.
+    pub(super) const RECHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+    /// Pause after a read that failed outright, so a pipe that fails
+    /// immediately and forever cannot spin a core.
+    const FAILED_READ_BACKOFF: Duration = Duration::from_millis(100);
+
+    /// Blocks until a signal number is recorded in `pending` and returns it.
+    ///
+    /// `wake` only shortens the wait: whatever a read returns (a byte, a
+    /// timeout, end of file, or the spurious `EBADF` described in the module
+    /// docs), the answer comes from `pending`.
+    pub(super) fn wait_for_signal(mut wake: impl Read, pending: &AtomicUsize) -> usize {
+        let mut buffer = [0_u8; 64];
+        loop {
+            let signal = pending.load(Ordering::SeqCst);
+            if signal != NO_SIGNAL {
+                return signal;
+            }
+            match wake.read(&mut buffer) {
+                Ok(read) if read > 0 => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) => {}
+                Ok(_) | Err(_) => std::thread::sleep(FAILED_READ_BACKOFF),
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -145,5 +209,45 @@ mod tests {
                 .expect("handler ran"),
             TerminationSignal::HangUp
         );
+    }
+
+    /// macOS can fail the watcher's blocked read with `EBADF` while its
+    /// descriptor is perfectly valid (see the module docs). That must neither
+    /// panic nor be mistaken for a signal: the watcher keeps waiting and still
+    /// reports the signal recorded afterwards.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_wake_read_is_survived() {
+        use std::io::{self, Read};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        /// Fails like the kernel does, and records a signal only after a few
+        /// failures so the watcher has to outlive them.
+        struct BrokenPipe {
+            reads: usize,
+            pending: Arc<AtomicUsize>,
+        }
+
+        impl Read for BrokenPipe {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                match self.reads {
+                    1 => Err(io::Error::from_raw_os_error(9)),
+                    2 => Ok(0),
+                    _ => {
+                        self.pending.store(15, Ordering::SeqCst);
+                        Err(io::Error::from_raw_os_error(9))
+                    }
+                }
+            }
+        }
+
+        let pending = Arc::new(AtomicUsize::new(super::unix::NO_SIGNAL));
+        let wake = BrokenPipe {
+            reads: 0,
+            pending: Arc::clone(&pending),
+        };
+        assert_eq!(super::unix::wait_for_signal(wake, &pending), 15);
     }
 }

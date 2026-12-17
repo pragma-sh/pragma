@@ -6291,6 +6291,7 @@ name = "pragma-platform"
 version = "1.9.0"
 dependencies = [
  "ctrlc",
+ "netstat2",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
@@ -6324,7 +6325,6 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "daemonize",
- "netstat2",
  "portable-pty",
  "pragma-computer",
  "pragma-constants",

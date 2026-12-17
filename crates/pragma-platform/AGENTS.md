@@ -30,7 +30,30 @@ target, return an `Err` that says so. Do not no-op.
 | `disk`        | `st_blocks * 512`; `(dev, ino)` dedup                                         | apparent `len()`; no link identity (stable `std` has none) |
 | `dock`        | macOS: `applicationDockMenu:` on tao's delegate; Linux: `.desktop` `Actions=` | jump-list tasks (`ICustomDestinationList`)                 |
 | `descriptors` | count of `/dev/fd` entries (diagnostics for `EMFILE`)                         | `None`: no descriptor table or limit to report             |
-| `signals`     | `signal-hook` iterator thread for `SIGTERM`/`SIGINT`/`SIGHUP`                 | `ctrlc` (Ctrl-C/Ctrl-Break, reported as `Interrupt`)       |
+| `signals`     | `signal-hook` flag + self-pipe wake-up for `SIGTERM`/`SIGINT`/`SIGHUP`        | `ctrlc` (Ctrl-C/Ctrl-Break, reported as `Interrupt`)       |
+| `listeners`   | macOS: `lsof` restricted to the given pids; Linux: `netstat2`, filtered       | `netstat2` (IP helper table), filtered to the given pids   |
+
+### `signals` and `listeners` — one macOS kernel race, two rules
+
+On macOS, reading a descriptor's socket details from another process (`proc_pidfdinfo`:
+`lsof`, Activity Monitor, a port scan) at the instant that process closes the descriptor
+fails the **original owner's** blocked call on the shared socket. Every child does exactly
+that to its inherited copies on `exec`, so a parent that spawns children can see a blocked
+`read` return `EBADF` (a retry works) and a blocked `accept` return `ECONNABORTED` (the
+listener stays dead; `pragma-server`'s `listener.rs` watchdog replaces it). It reproduces
+in a few dozen spawns with a loop of `posix_spawn` beside a thread inspecting the children.
+
+- **A blocked read on a long-lived descriptor must never be fatal.** `signal-hook`'s
+  `Signals` iterator panics on any read error; under `panic = "abort"` that was the
+  recurring `pragma-server` crash (`Bad file descriptor` on thread `termination-signals`).
+  `signals` therefore keeps the signal in an atomic and treats its pipe as a wake-up
+  only. Do not swap the iterator back in.
+- **Never scan every process's sockets from a process that spawns children.** A
+  machine-wide scan (`netstat2` on macOS) inspects the caller's own half-started
+  children and triggers the race against itself. `listeners` takes the pids to inspect,
+  and `pragma-server`'s `ports.rs` leaves out its own children that have not finished
+  `exec`. Another program can still trigger it from outside, which is why the first rule
+  and the listener watchdog both stay.
 
 ### `dock` — the only `unsafe` in the workspace
 

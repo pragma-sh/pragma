@@ -843,7 +843,7 @@ becomes a real support burden, the place to fix it is a probe in `pragma-platfor
 **Never add a `#[cfg(unix)]` block with a silently-empty `#[cfg(not(unix))]` twin.** That
 pattern is how a security guarantee quietly disappears — it is exactly what let the
 GitHub token be written world-readable on Windows. Platform differences belong in
-`crates/pragma-platform`, which owns twelve seams and has a real implementation for each
+`crates/pragma-platform`, which owns thirteen seams and has a real implementation for each
 on every target:
 
 | Seam          | What it owns                                                                       |
@@ -860,6 +860,7 @@ on every target:
 | `dock`        | The dock / taskbar icon menu: macOS dock menu, Windows jump list, Linux `.desktop` |
 | `descriptors` | Open-descriptor count for `EMFILE` diagnostics (`None` on Windows)                 |
 | `signals`     | Logging a `SIGTERM`/`SIGINT`/`SIGHUP` (Windows: Ctrl-C) before exiting             |
+| `listeners`   | TCP ports a given set of processes listens on (never a machine-wide scan on macOS) |
 
 **`unsafe` is denied workspace-wide, with exactly two documented exceptions:** the `dock`
 seam, which has no safe binding (an Objective-C method added to tao's app delegate on
