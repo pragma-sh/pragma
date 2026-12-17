@@ -340,15 +340,10 @@ mod tests {
 
     #[test]
     fn rejects_unknown_event_fields() {
-        let ledger = Ledger::collect(Box::new(Cursor::new(
-            b"{\"type\":\"agent\",\"worktreeId\":\"w\",\"tabId\":\"t\",\"agent\":\"a\",\"status\":\"running\",\"attentionKind\":null,\"command\":null,\"question\":null,\"options\":null,\"requestId\":null,\"extra\":true}\n".to_vec(),
-        )));
-        for _ in 0..20 {
-            if !ledger.schema_errors().is_empty() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+        let ledger = Ledger::default();
+        ledger.ingest_line(
+            "{\"type\":\"agent\",\"worktreeId\":\"w\",\"tabId\":\"t\",\"agent\":\"a\",\"status\":\"running\",\"attentionKind\":null,\"command\":null,\"question\":null,\"options\":null,\"requestId\":null,\"extra\":true}",
+        );
         assert_eq!(ledger.schema_errors().len(), 1);
     }
 
