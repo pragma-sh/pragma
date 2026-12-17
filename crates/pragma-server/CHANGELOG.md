@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.10.0](https://github.com/pragma-sh/pragma/compare/pragma-server-v1.9.0...pragma-server-v1.10.0) (2026-12-17)
+
+
+### Bug Fixes
+
+* **server:** survive the macOS descriptor-inspection race that aborted the server ([6d08c33](https://github.com/pragma-sh/pragma/commit/6d08c33dd0f61cca30a96553b7669a3c58d27d2c))
+* **server:** survive the macOS descriptor-inspection race that aborted the server ([aacf5d5](https://github.com/pragma-sh/pragma/commit/aacf5d5eb4b11101fec812b6f88c500479409385))
+
 ## [1.9.0](https://github.com/pragma-sh/pragma/compare/pragma-server-v1.8.0...pragma-server-v1.9.0) (2026-12-11)
 
 
