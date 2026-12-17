@@ -632,6 +632,13 @@ that shell or descendants before joining listener PIDs to tab/worktree ids. This
 filter is the security and UX boundary: never return unattributed host listeners, Pragma
 internals, or daemonized processes reparented outside the tab's process tree.
 
+The same ancestry walk decides which processes are **inspected** at all, through
+`pragma_platform::listeners`. On macOS, reading the sockets of the server's own child
+before it finishes `exec` can fail the server's blocked `read`/`accept` on the sockets
+that child inherited — the cause of the `termination-signals` crash and of the dead
+listener the watchdog replaces. `inspectable_pids` therefore drops a direct child still
+running the server's image. Never go back to a scan of every process.
+
 ## Computer tasks
 
 `computer/helper.rs` remembers reported OS permissions. A permission recheck after a missing macOS grant restarts the helper only when no native requests are pending, because AX trust denial is cached per process. Join the old stdout reader before registering replacement requests; stale replies and timeouts must not update or kill a replacement process. Granted helpers stay running. The helper's stderr is drained always: its last line is attached to the `helperUnavailable` failure every waiting caller receives, because a release helper aborts without leaving a WER report. `timeout_for` budgets an `open` for both the Start-menu catalog lookup and the window wait; budgeting only the wait killed a helper that was still working.

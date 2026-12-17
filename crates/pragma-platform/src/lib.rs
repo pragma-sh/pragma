@@ -17,6 +17,7 @@
 //! - [`install`] — replacing the installed desktop app with a downloaded build
 //!   and relaunching it.
 //! - [`ipc`] — the local socket the server binds and clients connect to.
+//! - [`listeners`] — which TCP ports a given set of processes listens on.
 //! - [`path`] — canonical paths external programs can read back.
 //! - [`perms`] — owner-only files and directories.
 //! - [`power`] — keeping the system awake while a remote client is served.
@@ -32,6 +33,7 @@ pub mod disk;
 pub mod dock;
 pub mod install;
 pub mod ipc;
+pub mod listeners;
 pub mod path;
 pub mod perms;
 pub mod power;
