@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.2.8](https://github.com/pragma-sh/pragma/compare/grok-plugin-v1.2.7...grok-plugin-v1.2.8) (2026-12-18)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * devDependencies
+    * @pragma-sh/plugin bumped to 1.11.0
+    * @pragma-sh/watcher-kit bumped to 1.11.0
+
 ## [1.2.7](https://github.com/pragma-sh/pragma/compare/grok-plugin-v1.2.6...grok-plugin-v1.2.7) (2026-12-17)
 
 

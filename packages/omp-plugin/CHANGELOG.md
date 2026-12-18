@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.1.4](https://github.com/pragma-sh/pragma/compare/omp-plugin-v1.1.3...omp-plugin-v1.1.4) (2026-12-18)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * devDependencies
+    * @pragma-sh/pi-plugin bumped to 1.3.6
+    * @pragma-sh/plugin bumped to 1.11.0
+    * @pragma-sh/sdk bumped to 1.11.0
+
 ## [1.1.3](https://github.com/pragma-sh/pragma/compare/omp-plugin-v1.1.2...omp-plugin-v1.1.3) (2026-12-17)
 
 
