@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.11.0](https://github.com/pragma-sh/pragma/compare/watcher-v1.10.0...watcher-v1.11.0) (2026-12-18)
+
+
+### Miscellaneous Chores
+
+* **watcher:** Synchronize desktop versions
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @pragma-sh/sdk bumped to 1.11.0
+
 ## [1.10.0](https://github.com/pragma-sh/pragma/compare/watcher-v1.9.0...watcher-v1.10.0) (2026-12-17)
 
 

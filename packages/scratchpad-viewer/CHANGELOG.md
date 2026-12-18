@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.11.0](https://github.com/pragma-sh/pragma/compare/scratchpad-viewer-v1.10.0...scratchpad-viewer-v1.11.0) (2026-12-18)
+
+
+### Miscellaneous Chores
+
+* **scratchpad-viewer:** Synchronize desktop versions
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @pragma-sh/constants bumped from ^1.10.0 to ^1.11.0
+    * @pragma-sh/scratchpad-contract bumped from ^1.10.0 to ^1.11.0
+  * devDependencies
+    * @pragma-sh/scratchpad bumped to 1.11.0
+
 ## [1.10.0](https://github.com/pragma-sh/pragma/compare/scratchpad-viewer-v1.9.0...scratchpad-viewer-v1.10.0) (2026-12-17)
 
 

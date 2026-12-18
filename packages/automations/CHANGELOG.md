@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.11.0](https://github.com/pragma-sh/pragma/compare/automations-v1.10.0...automations-v1.11.0) (2026-12-18)
+
+
+### Miscellaneous Chores
+
+* **automations:** Synchronize desktop versions
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @pragma-sh/sidecar-kit bumped from ^1.10.0 to ^1.11.0
+
 ## [1.10.0](https://github.com/pragma-sh/pragma/compare/automations-v1.9.0...automations-v1.10.0) (2026-12-17)
 
 

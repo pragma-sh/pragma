@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.11.0](https://github.com/pragma-sh/pragma/compare/constants-v1.10.0...constants-v1.11.0) (2026-12-18)
+
+
+### Miscellaneous Chores
+
+* **constants:** Synchronize desktop versions
+
 ## [1.10.0](https://github.com/pragma-sh/pragma/compare/constants-v1.9.0...constants-v1.10.0) (2026-12-17)
 
 

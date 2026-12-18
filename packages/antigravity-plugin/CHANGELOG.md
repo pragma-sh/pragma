@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.1.4](https://github.com/pragma-sh/pragma/compare/antigravity-plugin-v1.1.3...antigravity-plugin-v1.1.4) (2026-12-18)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * devDependencies
+    * @pragma-sh/plugin bumped to 1.11.0
+    * @pragma-sh/watcher-kit bumped to 1.11.0
+
 ## [1.1.3](https://github.com/pragma-sh/pragma/compare/antigravity-plugin-v1.1.2...antigravity-plugin-v1.1.3) (2026-12-17)
 
 

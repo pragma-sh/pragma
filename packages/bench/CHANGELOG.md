@@ -1,5 +1,7 @@
 # Changelog
 
+## [1.2.8](https://github.com/pragma-sh/pragma/compare/bench-v1.2.7...bench-v1.2.8) (2026-12-18)
+
 ## [1.2.7](https://github.com/pragma-sh/pragma/compare/bench-v1.2.6...bench-v1.2.7) (2026-12-17)
 
 ## [1.2.6](https://github.com/pragma-sh/pragma/compare/bench-v1.2.5...bench-v1.2.6) (2026-12-11)
