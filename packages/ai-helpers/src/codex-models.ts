@@ -84,6 +84,27 @@ function subscriptionCost(id: string, insights: ModelInsights): Model<Api>["cost
   };
 }
 
+function catalogModel(
+  row: Record<string, unknown>,
+  id: string,
+  base: Model<Api>,
+  insights: ModelInsights,
+): Model<Api> {
+  return {
+    ...base,
+    id,
+    name: typeof row.display_name === "string" ? row.display_name : id,
+    contextWindow:
+      typeof row.context_window === "number" && row.context_window > 0
+        ? row.context_window
+        : base.contextWindow,
+    reasoning: Array.isArray(row.supported_reasoning_levels)
+      ? row.supported_reasoning_levels.length > 0
+      : base.reasoning,
+    cost: base.id === id ? base.cost : subscriptionCost(id, insights),
+  };
+}
+
 /** Replace only pi's built-in Codex candidates with the visible account catalog. */
 export function withCodexCatalog(
   models: Model<Api>[],
@@ -104,21 +125,8 @@ export function withCodexCatalog(
     if (!id) continue;
     valid = true;
     if (row.visibility !== "list" || id === "auto" || available.has(id)) continue;
-    const existing = known.get(id);
-    const contextWindow =
-      typeof row.context_window === "number" && row.context_window > 0
-        ? row.context_window
-        : (existing ?? template).contextWindow;
-    available.set(id, {
-      ...(existing ?? template),
-      id,
-      name: typeof row.display_name === "string" ? row.display_name : id,
-      contextWindow,
-      reasoning: Array.isArray(row.supported_reasoning_levels)
-        ? row.supported_reasoning_levels.length > 0
-        : (existing ?? template).reasoning,
-      cost: existing?.cost ?? subscriptionCost(id, insights),
-    });
+    const base = known.get(id) ?? template;
+    available.set(id, catalogModel(row, id, base, insights));
   }
   if (!valid) return models;
   return [...models.filter((model) => !isCodex(model)), ...available.values()];
