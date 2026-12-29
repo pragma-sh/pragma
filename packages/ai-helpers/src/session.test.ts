@@ -35,7 +35,12 @@ vi.mock("./pick-model.ts", () => ({
 
 import { RUN_FALLBACK } from "./constants.ts";
 import { NoWorkingModelError } from "./run-failure.ts";
-import { createPragmaSession, runPromptToText, runPromptWithFallback } from "./session.ts";
+import {
+  createPragmaSession,
+  runPromptToText,
+  runPromptWithFallback,
+  runPromptStreamingWithFallback,
+} from "./session.ts";
 
 function sessionWithEvents(events: readonly unknown[]): AgentSession {
   let listener: ((event: unknown) => void) | undefined;
@@ -274,8 +279,47 @@ describe("runPromptWithFallback", () => {
     ];
 
     await expect(runPromptWithFallback(fallbackOptions, "prompt", (raw) => raw)).rejects.toThrow(
-      "opencode-go (minimax-m3): 401 Invalid API key. github-copilot (gpt-5.4): 429 quota exceeded",
+      "opencode-go (minimax-m3): Authentication failed. Sign in again or update your API key in Settings → AI. github-copilot (gpt-5.4): 429 quota exceeded",
     );
+  });
+
+  it("falls back when streaming session creation fails", async () => {
+    mocks.candidates = [
+      candidate("opencode-go", "old", {}),
+      candidate("openai-codex", "current", { reply: "answer" }),
+    ];
+    mocks.createAgentSession.mockRejectedValueOnce(new Error("401 unauthorized"));
+    const delta = vi.fn();
+    await expect(runPromptStreamingWithFallback(fallbackOptions, "prompt", delta)).resolves.toBe(
+      "answer",
+    );
+    expect(delta).toHaveBeenCalledWith("answer");
+  });
+
+  it("resets a partial answer when the final message reports a model rejection", async () => {
+    mocks.candidates = [
+      candidate("openai-codex", "old", {}),
+      candidate("openai-codex", "current", { reply: "answer" }),
+    ];
+    const session = sessionWithEvents([
+      { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "partial" } },
+      {
+        type: "agent_end",
+        messages: [{ role: "assistant", stopReason: "error", errorMessage: "403 model_not_found" }],
+      },
+    ]);
+    mocks.createAgentSession.mockResolvedValueOnce({ session });
+    const events: string[] = [];
+    await expect(
+      runPromptStreamingWithFallback(
+        fallbackOptions,
+        "prompt",
+        (text) => events.push(text),
+        () => events.push("reset"),
+      ),
+    ).resolves.toBe("answer");
+    expect(events).toEqual(["partial", "reset", "answer"]);
+    expect(session.dispose).toHaveBeenCalledOnce();
   });
 
   it("reports an empty tier without attempting anything", async () => {

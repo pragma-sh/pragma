@@ -131,7 +131,7 @@ describe("selectModel — fast", () => {
     expect(selectModel("fast", models, { now: NOW, insights: data })?.id).toBe("snappy-20260601");
   });
 
-  it("drops the pool's least capable models before ranking on speed", () => {
+  it("deprioritizes the pool's least capable models before ranking on speed", () => {
     // Six models so the percentile cut applies; speed runs inverse to
     // capability, so the winner is whatever survives the P40 intelligence floor.
     const models = [
@@ -407,6 +407,31 @@ describe("selectModel — high", () => {
 });
 
 describe("stored credentials", () => {
+  it("tries another subscription before repeating a provider, keeping ambient keys last", () => {
+    const models = ["a", "b", "c"].map((id) => model({ id, reasoning: true }));
+    models.push(
+      model({ id: "d", provider: "openai-codex", reasoning: true }),
+      model({ id: "free", provider: "opencode", reasoning: true, cost: ZERO_COST }),
+    );
+    expect(
+      selectModelCandidates("standard", models, {
+        credentialedProviders: ["anthropic", "openai-codex"],
+      }).map((entry) => entry.id),
+    ).toEqual(["a", "d", "b", "c", "free"]);
+  });
+
+  it("keeps reasoning subscriptions available behind fast non-reasoning models", () => {
+    const codex = model({ id: "codex", provider: "openai-codex", reasoning: true });
+    const models = [model({ id: "fast" }), codex];
+    expect(selectModelCandidates("fast", models)).toEqual(models);
+    expect(selectModel("fast", models, { credentialedProviders: ["openai-codex"] })).toBe(
+      models[1],
+    );
+    expect(
+      selectModel("fast", [{ ...opusPriced("unaffordable"), reasoning: false }, codex])?.id,
+    ).toBe("codex");
+  });
+
   it("ranks a provider the user signed in to ahead of an environment-only one", () => {
     const models = [
       model({ id: "free-20260601", provider: "opencode", reasoning: true, cost: ZERO_COST }),

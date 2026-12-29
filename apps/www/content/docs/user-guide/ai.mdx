@@ -32,6 +32,19 @@ The same step offers an optional **System 1 model** card at the top. That key po
 [Auto mode](/docs/user-guide/auto-mode) in the agent pickers and, together with these
 helpers, [AI merge-conflict resolution](/docs/user-guide/github#resolving-merge-conflicts-with-ai).
 
+## When your model or plan changes
+
+Pragma checks the models available to your signed-in Codex account for each built-in
+AI request. If it can't reach the catalog, it uses the bundled model list. When a
+model is unavailable, Pragma can try another model or connected provider, up to
+three attempts in total.
+
+If the error asks you to sign in again, open **Settings → AI → Add a provider** and
+choose the same provider to reconnect. For an API key, enter a valid replacement.
+If the error mentions model access, check which models your plan includes or
+connect another provider. For a usage limit, wait for it to reset or use another
+account.
+
 ## Inline edit
 
 In any code editor, select lines and press **<Keys mac="⌘K" other="Ctrl+K" />**:

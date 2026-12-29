@@ -69,6 +69,7 @@ The Rust side parses the last non-empty line.
 | `cli.ts`              | The `pragma-ai` sidecar entrypoint — arg parsing, NDJSON I/O, command dispatch       |
 | `index.ts`            | Public package surface — re-exports only; import from here, not deep paths           |
 | `auth.ts`             | Auth methods, `AuthStorage`/`ModelRegistry` creation, OAuth login, API keys          |
+| `codex-models.ts`     | Discover the current ChatGPT subscription catalog for the built-in Codex transport   |
 | `pick-model.ts`       | Ranks/selects a model for a `ModelKind` (`fast` / `standard` / `high`)               |
 | `constants.ts`        | `PICK_MODEL` / `MODEL_INSIGHTS` knobs + `ModelKind`. **TS-only** (see below)         |
 | `model-date.ts`       | Parses release dates out of model ids for the recency filter                         |
@@ -177,16 +178,19 @@ Three tiers, all picked automatically from the user's **authenticated** models:
 | ---------- | ------- | ---------------------------------- | ------------------------------------------ |
 | `fast`     | Sonnet  | Throughput (prefers non-reasoning) | commit message                             |
 | `standard` | Sonnet  | Capability weighed against price   | commit plan, PR draft, inline edit, ask AI |
-| `high`     | Opus    | Capability alone                   | _no consumer yet_                          |
+| `high`     | Opus    | Capability alone                   | merge-conflict verification                |
 
 `fast` shares the mid-tier ceiling with `standard` because its goal is latency,
 and paying frontier rates for speed is never the trade you want.
 
-**`high` is intentionally unused for now** — it is built, tested, and waiting for
-a caller. Do not "clean it up" as dead code, and do not repoint an existing
-feature at it without asking.
-
-Three rules make this hold up over time:
+For each prompt, `session.ts` loads the account's visible Codex models alongside
+modelgrep insights. Only use pi's stored Codex OAuth identity and the fixed ChatGPT
+endpoint. The Codex CLI cache can belong to another account. Keep status checks
+local. Transient lookup errors leave pi's models available. A rejected login
+skips Codex without spending a prompt attempt. A successful lookup replaces
+the built-in Codex list, including ids newer than pi. Keep pi prices for known
+models and use modelgrep prices for new ones. Unpriced subscription models rank
+at the routine ceiling. Never apply that estimate to a metered API key.
 
 - **Rankings are percentiles of the user's own pool, never absolute numbers.**
   A user with one Anthropic key and a user with the whole OpenRouter catalog
@@ -207,8 +211,9 @@ Three rules make this hold up over time:
   and failed the whole run with `401 Invalid API key` — on the phone only, since
   the desktop app is launched from Finder and never saw the variable. So
   `selectModelCandidates` takes `credentialedProviders` (`AuthStorage.list()`)
-  and stable-partitions the ranked list: signed-in providers first, ambient ones
-  still tried, just last. Pass it wherever a registry pool is ranked.
+  and tries each signed-in provider's best model before their second choices.
+  Ambient providers come last. Fast-tier reasoning and benchmark preferences
+  affect order and must leave fallback models available.
 - **Ranking bands, then recency.** Normalized scores are grouped into bands
   `tieBand` wide, grown down from the leader (not a fixed grid, which would split
   0.999 from 1.0). Inside a band, newer wins, then cheaper, then larger context,
@@ -224,25 +229,13 @@ one rejected key turned into ~50 serial 401s and an error naming a model the
 user had never chosen. Do not reintroduce a local loop.
 
 `runPromptWithFallback` walks the ranked candidates
-serially until one answers. Selection only knows what a provider _offers_, never
-what it will _serve_ — a rejected key, an exhausted subscription, or a plan that
-does not include the model all look identical until the request is made. Two
-bounds keep that from becoming a minute of silence, both in `run-failure.ts`:
-
-- **A provider-scoped failure retires the provider.** Auth, quota, and billing
-  errors (`401`/`403`/`402`/`429`, "invalid api key", "usage limit") condemn
-  every model behind that credential, so the remaining ones are skipped instead
-  of re-proving the same expired key a dozen times. Everything else — `400 model
-not available`, context overflow — blames only that model, and a sibling is
-  tried.
-- **`RUN_FALLBACK.maxAttempts` caps the walk** (3). A tier can offer twenty
-  candidates and an interactive helper cannot spend twenty round-trips on them.
-
-`NoWorkingModelError` reports **one error per provider**, not the last
-candidate's. The last candidate is the worst-ranked model of whichever provider
-sorted last, so its error is the least informative in the set — that is how a
-rejected opencode key plus an out-of-quota Copilot surfaced in the UI as a bare
-"400 model not available" after ~20s of waiting.
+serially until one answers, up to `RUN_FALLBACK.maxAttempts` (3). Streaming
+uses the same loop and clears abandoned partial answers. In `run-failure.ts`,
+classify the full error before shortening it. A model-specific denial, even a
+403, leaves sibling models eligible. Authentication, billing and quota failures
+retire the provider for this request. Report one reason per provider, preferring
+account failures over model errors, and direct users to Settings → AI to
+reconnect only for authentication problems.
 
 **Bump `MODEL_INSIGHTS.cacheVersion` whenever `ModelInsight` gains a field.** An
 old cache still parses; the new field just reads `null`. When that field is one

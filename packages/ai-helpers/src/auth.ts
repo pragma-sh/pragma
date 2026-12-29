@@ -1,6 +1,8 @@
 import { getProviders, type OAuthLoginCallbacks } from "@earendil-works/pi-ai";
 import { AuthStorage, ModelRegistry } from "@earendil-works/pi-coding-agent";
 
+import { CODEX_CATALOG } from "./constants.ts";
+
 /**
  * A single authorization method shown on the AI setup screen.
  *
@@ -21,7 +23,7 @@ export interface AiAuthMethod {
 }
 
 /** The OAuth subscription providers pi registers by default. */
-const OAUTH_PROVIDER_IDS = new Set(["anthropic", "openai-codex", "github-copilot"]);
+const OAUTH_PROVIDER_IDS = new Set(["anthropic", CODEX_CATALOG.provider, "github-copilot"]);
 
 /**
  * The methods to highlight on the setup screen, in display order. Each entry
@@ -30,7 +32,7 @@ const OAUTH_PROVIDER_IDS = new Set(["anthropic", "openai-codex", "github-copilot
  */
 const FEATURED_METHODS: ReadonlyArray<Omit<AiAuthMethod, "featured">> = [
   { provider: "anthropic", kind: "oauth", label: "Claude Code (Claude Pro/Max)" },
-  { provider: "openai-codex", kind: "oauth", label: "Codex (ChatGPT Plus/Pro)" },
+  { provider: CODEX_CATALOG.provider, kind: "oauth", label: "Codex (ChatGPT Plus/Pro)" },
   { provider: "openrouter", kind: "api-key", label: "OpenRouter" },
   { provider: "github-copilot", kind: "oauth", label: "GitHub Copilot" },
   { provider: "google", kind: "api-key", label: "Google AI (Gemini)" },
@@ -45,7 +47,7 @@ const API_KEY_EXCLUDE = new Set([
   "cloudflare-ai-gateway",
   "cloudflare-workers-ai",
   "github-copilot",
-  "openai-codex",
+  CODEX_CATALOG.provider,
 ]);
 
 /** Friendly labels for API-key providers; unlisted ids are title-cased. */

@@ -1,6 +1,6 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 
-import type { ModelKind } from "./constants.ts";
+import { CODEX_CATALOG, type ModelKind } from "./constants.ts";
 
 /**
  * How far a failed attempt generalizes.
@@ -19,90 +19,99 @@ export type FailureScope = "model" | "provider";
 export interface AttemptFailure {
   provider: string;
   modelId: string;
-  /** The provider's message, trimmed and length-capped. */
+  /** A short explanation or the provider's length-capped message. */
   message: string;
   scope: FailureScope;
 }
 
-/**
- * Messages that indict the credential or the account rather than the model.
- * Matched against the provider's raw error text, which is the only signal pi
- * surfaces — the SDK flattens HTTP failures into a string.
- */
-const PROVIDER_SCOPE_PATTERNS: readonly RegExp[] = [
-  /\b401\b/,
-  /\b403\b/,
-  /\b402\b/,
-  /\b429\b/,
-  /invalid api key/i,
-  /unauthorized/i,
-  /authentication/i,
-  /credentials/i,
-  /quota/i,
-  /usage limit/i,
-  /rate.?limit/i,
-  /insufficient (credit|balance|funds)/i,
-  /payment required/i,
+// pi flattens HTTP errors to text, sometimes including a prefixed JSON
+// envelope. Inspect the complete message before truncating it for display.
+const AUTH_PATTERNS = [
+  /\b401\b|unauthorized|authentication|credentials|invalid_grant|re-?authenticate/i,
+  /(?:invalid|incorrect|missing|no)[ _-]api[ _-]key|api[ _-]key[ _-]invalid/i,
+  /(?:expired|invalid|revoked)[ _-](?:access[ _-]|refresh[ _-])?token/i,
+  /token.{0,30}(?:expired|invalid|revoked|reused)|failed to (?:refresh|extract accountId)/i,
+  /session (?:has )?expired|please (?:log|sign) in again/i,
 ];
+
+const MODEL_ACCESS_PATTERNS = [
+  /model_not_(?:found|in_accessible_catalog)|unsupported_model|model_access_denied/i,
+  /model.{0,100}(?:not (?:available|supported|found|included|enabled|allowed)|unavailable|does not exist|deprecated|retired)/i,
+  /(?:no|do not have|does not have|denied) access to (?:the |this )?model/i,
+];
+
+const ACCOUNT_PATTERN =
+  /\b(?:402|429)\b|quota|usage[ _-]limit|rate.?limit|insufficient (?:credit|balance|funds)|payment required/i;
 
 /** Longest provider message kept per failure; enough to name the cause. */
 const MAX_MESSAGE_CHARS = 240;
 
-function errorText(error: unknown): string {
-  const raw = error instanceof Error ? error.message : String(error);
-  const collapsed = raw.replace(/\s+/g, " ").trim();
-  return collapsed.length > MAX_MESSAGE_CHARS
-    ? `${collapsed.slice(0, MAX_MESSAGE_CHARS)}…`
-    : collapsed;
+/** Recovery instructions shared by catalog discovery and failed prompts. */
+export function authenticationMessage(provider?: string): string {
+  const action =
+    provider === CODEX_CATALOG.provider
+      ? "Sign in to Codex again in Settings → AI."
+      : "Sign in again or update your API key in Settings → AI.";
+  return `Authentication failed. ${action}`;
 }
 
-/** Whether `error` condemns the whole provider or just the model that raised it. */
+function failureDetails(
+  error: unknown,
+  provider?: string,
+): Pick<AttemptFailure, "scope" | "message"> {
+  const raw = error instanceof Error ? error.message : String(error);
+  const text = raw.replace(/\s+/g, " ").trim();
+  const message = text.length > MAX_MESSAGE_CHARS ? `${text.slice(0, MAX_MESSAGE_CHARS)}…` : text;
+  if (ACCOUNT_PATTERN.test(text)) return { scope: "provider", message };
+  if (AUTH_PATTERNS.some((pattern) => pattern.test(text))) {
+    return { scope: "provider", message: authenticationMessage(provider) };
+  }
+  // A 403 for one model need not rule out siblings on the same plan.
+  if (MODEL_ACCESS_PATTERNS.some((pattern) => pattern.test(text))) {
+    return {
+      scope: "model",
+      message:
+        "This model is unavailable on your current plan. Check model access or connect another provider in Settings → AI.",
+    };
+  }
+  return { scope: /\b403\b/.test(text) ? "provider" : "model", message };
+}
+
+/** Whether the failure rules out the whole provider or only one model. */
 export function classifyFailure(error: unknown): FailureScope {
-  const message = errorText(error);
-  return PROVIDER_SCOPE_PATTERNS.some((pattern) => pattern.test(message)) ? "provider" : "model";
+  return failureDetails(error).scope;
 }
 
 /** Record one candidate's failure, classified for the fallback loop. */
 export function describeFailure(model: Model<Api>, error: unknown): AttemptFailure {
-  return {
-    provider: model.provider,
-    modelId: model.id,
-    message: errorText(error),
-    scope: classifyFailure(error),
-  };
+  const details = failureDetails(error, model.provider);
+  return { provider: model.provider, modelId: model.id, ...details };
 }
 
-/** The first failure recorded for each provider, in the order they were tried. */
-function firstPerProvider(failures: readonly AttemptFailure[]): AttemptFailure[] {
-  const seen = new Set<string>();
-  return failures.filter((failure) => {
-    if (seen.has(failure.provider)) return false;
-    seen.add(failure.provider);
-    return true;
-  });
+/** Keep one reason per provider, preferring account failures over earlier model misses. */
+function providerDetails(failures: readonly AttemptFailure[]): string {
+  const reasons = new Map<string, AttemptFailure>();
+  for (const failure of failures) {
+    const previous = reasons.get(failure.provider);
+    if (!previous || (previous.scope === "model" && failure.scope === "provider")) {
+      reasons.set(failure.provider, failure);
+    }
+  }
+  return [...reasons.values()]
+    .map(({ provider, modelId, message }) => {
+      const label = provider === CODEX_CATALOG.provider ? "Codex" : provider;
+      return `${label} (${modelId}): ${message}`;
+    })
+    .join(" ");
 }
 
-/**
- * Raised when every candidate model of a tier failed.
- *
- * The message names **each provider's own** error rather than the last
- * candidate's: the last candidate is the worst-ranked model of whichever
- * provider happened to sort last, so its error is the least informative one in
- * the set. Reporting per provider is what turns "400 model not available" into
- * "your opencode-go key is rejected and Copilot is out of quota".
- */
+/** Raised when no model answered within the tier's attempt budget. */
 export class NoWorkingModelError extends Error {
   readonly failures: readonly AttemptFailure[];
 
   constructor(modelKind: ModelKind, failures: readonly AttemptFailure[]) {
-    const detail = firstPerProvider(failures)
-      .map((failure) => `${failure.provider} (${failure.modelId}): ${failure.message}`)
-      .join(" ");
-    super(
-      detail
-        ? `Every available ${modelKind} model failed. ${detail}`
-        : `Every available ${modelKind} model failed.`,
-    );
+    const detail = providerDetails(failures);
+    super(`No ${modelKind} model responded. ${detail}`.trim());
     this.name = "NoWorkingModelError";
     this.failures = failures;
   }
