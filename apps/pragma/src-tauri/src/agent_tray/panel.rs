@@ -277,6 +277,15 @@ mod tests {
 
     const WIDTH: f64 = 320.0;
 
+    /// Compares logical px, far below anything visible.
+    #[track_caller]
+    fn assert_close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "expected {expected}, got {actual}"
+        );
+    }
+
     fn placement(icon_x: f64, icon_y: f64, screen: Area) -> Placement {
         Placement {
             icon: Area {
@@ -301,32 +310,33 @@ mod tests {
     #[test]
     fn opens_centred_below_a_menu_bar_icon() {
         let (x, y) = placement(800.0, 0.0, screen(24.0, 876.0)).origin(WIDTH, 200.0);
-        assert_eq!((x, y), (652.0, 30.0));
+        assert_close(x, 652.0);
+        assert_close(y, 30.0);
     }
 
     #[test]
     fn opens_above_a_bottom_taskbar_icon() {
         let (_, y) = placement(800.0, 868.0, screen(0.0, 860.0)).origin(WIDTH, 200.0);
-        assert_eq!(y, 662.0);
+        assert_close(y, 662.0);
     }
 
     #[test]
     fn stays_on_screen_at_either_edge() {
         let right = placement(1410.0, 0.0, screen(24.0, 876.0)).origin(WIDTH, 200.0);
-        assert_eq!(right.0, 1440.0 - WIDTH - GAP);
+        assert_close(right.0, 1440.0 - WIDTH - GAP);
         let left = placement(0.0, 0.0, screen(24.0, 876.0)).origin(WIDTH, 200.0);
-        assert_eq!(left.0, GAP);
+        assert_close(left.0, GAP);
     }
 
     #[test]
     fn height_is_capped_by_the_limit_and_the_screen() {
         let tall = placement(0.0, 0.0, screen(24.0, 876.0));
-        assert_eq!(
+        assert_close(
             tall.fit_height(5000.0),
-            as_f64(CONSTANTS.agent_tray.max_height.get())
+            as_f64(CONSTANTS.agent_tray.max_height.get()),
         );
         let short = placement(0.0, 0.0, screen(24.0, 300.0));
-        assert_eq!(short.fit_height(5000.0), 300.0 - 2.0 * GAP);
-        assert_eq!(tall.fit_height(120.0), 120.0);
+        assert_close(short.fit_height(5000.0), 300.0 - 2.0 * GAP);
+        assert_close(tall.fit_height(120.0), 120.0);
     }
 }
