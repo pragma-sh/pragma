@@ -14,6 +14,8 @@ import { fileURLToPath } from "node:url";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { turnSnapshot } from "../hooks/questions";
+
 const REPORT_SH = fileURLToPath(new URL("../hooks/report.sh", import.meta.url));
 const TAB_ID = "tab-test";
 
@@ -157,6 +159,49 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5000): Promise<void
     await sleep(20);
   }
 }
+
+describe("turnSnapshot", () => {
+  const request = {
+    type: "response_item",
+    payload: {
+      type: "function_call",
+      name: "request_user_input_async",
+      call_id: "ask",
+      arguments: {
+        questions: [{ title: "Choose", options: ["A", "B"] }, { title: "Why?" }],
+      },
+    },
+  };
+
+  it("keeps both questions after acceptance and ignores another turn's completion", async () => {
+    const { path } = transcript([
+      request,
+      {
+        type: "response_item",
+        payload: { type: "function_call_output", call_id: "ask", output: { accepted: true } },
+      },
+      { type: "event_msg", payload: { type: "task_complete", turn_id: "old" } },
+    ]);
+    expect(await turnSnapshot(path, 0, "turn-1")).toMatchObject({
+      requestId: "ask",
+      questions: [
+        { question: "Choose", options: [{ label: "A" }, { label: "B" }] },
+        { question: "Why?", options: [] },
+      ],
+    });
+  });
+
+  it("drops a question that Codex rejected before showing it", async () => {
+    const { path } = transcript([
+      request,
+      {
+        type: "response_item",
+        payload: { type: "function_call_output", call_id: "ask", output: '{"accepted":false}' },
+      },
+    ]);
+    expect(await turnSnapshot(path, 0, "turn-1")).toBe("none");
+  });
+});
 
 describe("report.sh", () => {
   it("no-ops outside Pragma", () => {
