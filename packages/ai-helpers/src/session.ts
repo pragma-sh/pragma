@@ -11,15 +11,16 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 
+import { loadCodexCatalog, withCodexCatalog } from "./codex-models.ts";
 import { type ModelKind, RUN_FALLBACK } from "./constants.ts";
 import type { AiFeatureContext } from "./feature-context.ts";
 import { loadModelInsights, type ModelInsights } from "./model-insights.ts";
-import { pickModel, selectModelCandidates } from "./pick-model.ts";
+import { selectModelCandidates } from "./pick-model.ts";
 import { type AttemptFailure, describeFailure, NoWorkingModelError } from "./run-failure.ts";
 
 /** Options for {@link createPragmaSession}. */
 export interface CreatePragmaSessionOptions {
-  /** Which model tier to select via {@link pickModel}. */
+  /** Which model tier to select via {@link selectModelCandidates}. */
   modelKind: ModelKind;
   /** Working directory — drives AGENTS.md discovery and skill loading. */
   cwd: string;
@@ -34,7 +35,7 @@ export interface CreatePragmaSessionOptions {
   excludeTools?: string[];
   noTools?: "all" | "builtin";
   customTools?: ToolDefinition[];
-  /** Explicit model to run. Defaults to {@link pickModel}. */
+  /** Explicit model to run. Defaults to {@link selectModelCandidates}. */
   model?: Model<Api>;
   /** modelgrep data used when this call has to pick the model itself. */
   insights?: ModelInsights;
@@ -95,7 +96,7 @@ function finalAssistantError(messages: readonly unknown[]): string | undefined {
 }
 
 /**
- * Create a pi agent session backed by a model chosen with {@link pickModel}.
+ * Create a pi agent session backed by a model chosen with {@link selectModelCandidates}.
  *
  * The session uses the default resource loader, so the worktree's `AGENTS.md`
  * is read into context and skills are available to be loaded; tools are limited
@@ -105,18 +106,7 @@ function finalAssistantError(messages: readonly unknown[]): string | undefined {
 export async function createPragmaSession(
   options: CreatePragmaSessionOptions,
 ): Promise<PragmaSession> {
-  const model =
-    options.model ??
-    pickModel(options.modelKind, {
-      authStorage: options.authStorage,
-      registry: options.registry,
-      insights: options.insights,
-    });
-  if (!model) {
-    throw new Error(
-      `No ${options.modelKind} model is available. Sign in to a provider that offers one.`,
-    );
-  }
+  const model = options.model ?? (await loadModelCandidates(options)).candidates[0];
 
   const agentDir = getAgentDir();
   const settingsManager = SettingsManager.create(options.cwd, agentDir);
@@ -149,20 +139,42 @@ export async function createPragmaSession(
  * The user's available models for a tier, best first, ranked with modelgrep
  * insights. Throws when the tier has no model at all.
  */
-async function loadModelCandidates(
-  kind: ModelKind,
-  registry: ModelRegistry,
-  credentialedProviders?: readonly string[],
-): Promise<Model<Api>[]> {
-  const insights = await loadModelInsights();
-  const candidates = selectModelCandidates(kind, registry.getAvailable(), {
-    insights,
-    credentialedProviders,
-  });
-  if (candidates.length === 0) {
-    throw new Error(`No ${kind} model is available. Sign in to a provider that offers one.`);
+async function loadModelCandidates({
+  modelKind,
+  registry,
+  authStorage,
+  insights: suppliedInsights,
+}: CreatePragmaSessionOptions): Promise<{
+  candidates: [Model<Api>, ...Model<Api>[]];
+  discoveryFailure?: AttemptFailure;
+}> {
+  const models = registry.getAvailable();
+  const [insights, catalog] = await Promise.all([
+    suppliedInsights ?? loadModelInsights(),
+    loadCodexCatalog(models, authStorage),
+  ]);
+  const [first, ...rest] = selectModelCandidates(
+    modelKind,
+    withCodexCatalog(models, catalog, insights),
+    {
+      insights,
+      credentialedProviders: authStorage.list(),
+    },
+  );
+  if (!first) {
+    if (catalog?.failure) throw new NoWorkingModelError(modelKind, [catalog.failure]);
+    const action = models.length
+      ? "Check your plan's model access or connect another provider in Settings → AI."
+      : "Sign in to a provider in Settings → AI.";
+    throw new Error(`No ${modelKind} model is available. ${action}`);
   }
-  return candidates;
+  return { candidates: [first, ...rest], discoveryFailure: catalog?.failure };
+}
+
+/** Streaming callbacks for a single attempt and for abandoning its partial answer. */
+interface StreamCallbacks {
+  onDelta?: (delta: string) => void;
+  onReset?: () => void;
 }
 
 /** Options for {@link runPromptWithFallback} — one feature's whole model setup. */
@@ -179,6 +191,7 @@ async function attemptPrompt<T>(
   model: Model<Api>,
   prompt: string,
   parse: (raw: string) => T,
+  stream?: StreamCallbacks,
 ): Promise<T> {
   const { session } = await createPragmaSession({
     modelKind: options.modelKind,
@@ -189,7 +202,7 @@ async function attemptPrompt<T>(
     tools: options.tools,
   });
   try {
-    return parse(await runPromptToText(session, prompt));
+    return parse(await runPromptToText(session, prompt, stream));
   } finally {
     session.dispose();
   }
@@ -215,13 +228,9 @@ export async function runPromptWithFallback<T>(
   options: RunPromptWithFallbackOptions,
   prompt: string,
   parse: (raw: string) => T,
+  stream?: StreamCallbacks,
 ): Promise<T> {
-  const candidates = await loadModelCandidates(
-    options.modelKind,
-    options.registry,
-    options.authStorage.list(),
-  );
-
+  const { candidates, discoveryFailure } = await loadModelCandidates(options);
   const failures: AttemptFailure[] = [];
   const retiredProviders = new Set<string>();
   for (const model of candidates) {
@@ -229,13 +238,15 @@ export async function runPromptWithFallback<T>(
     if (failures.length >= RUN_FALLBACK.maxAttempts) break;
     try {
       // oxlint-disable-next-line no-await-in-loop -- fallbacks are intentionally serial to avoid charging multiple providers for one answer.
-      return await attemptPrompt(options, model, prompt, parse);
+      return await attemptPrompt(options, model, prompt, parse, stream);
     } catch (error) {
+      stream?.onReset?.();
       const failure = describeFailure(model, error);
       failures.push(failure);
       if (failure.scope === "provider") retiredProviders.add(model.provider);
     }
   }
+  if (discoveryFailure) failures.unshift(discoveryFailure);
   throw new NoWorkingModelError(options.modelKind, failures);
 }
 
@@ -308,8 +319,8 @@ function handleSessionAgentEnd(
     state.text.trim() || state.latestAssistantText || finalAssistantText(event.messages);
   const finalError = state.latestAssistantError || finalAssistantError(event.messages);
   finish(() => {
-    if (finalText) resolve(finalText);
-    else if (finalError) reject(new Error(finalError));
+    if (finalError) reject(new Error(finalError));
+    else if (finalText) resolve(finalText);
     else reject(new Error("The model returned no text."));
   });
 }
@@ -326,10 +337,7 @@ function handleSessionAgentEnd(
 export function runPromptToText(
   session: AgentSession,
   prompt: string,
-  options?: {
-    onDelta?: (delta: string) => void;
-    onReset?: () => void;
-  },
+  options?: StreamCallbacks,
 ): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     const state: PromptRunState = {
@@ -371,9 +379,7 @@ export function runPromptToText(
 }
 
 /**
- * Like {@link runPromptWithFallback}, but streams assistant text deltas from
- * the attempt that ultimately succeeds. Failed attempts before any terminal
- * answer never emit deltas to the caller (each attempt gets a fresh session).
+ * Stream each attempt, resetting any abandoned partial answer before retrying.
  */
 export async function runPromptStreamingWithFallback(
   options: RunPromptWithFallbackOptions,
@@ -381,37 +387,5 @@ export async function runPromptStreamingWithFallback(
   onDelta: (delta: string) => void,
   onReset?: () => void,
 ): Promise<string> {
-  const candidates = await loadModelCandidates(
-    options.modelKind,
-    options.registry,
-    options.authStorage.list(),
-  );
-
-  const failures: AttemptFailure[] = [];
-  const retiredProviders = new Set<string>();
-  for (const model of candidates) {
-    if (retiredProviders.has(model.provider)) continue;
-    if (failures.length >= RUN_FALLBACK.maxAttempts) break;
-    // oxlint-disable-next-line no-await-in-loop -- fallbacks are intentionally serial to avoid charging multiple providers for one answer.
-    const { session } = await createPragmaSession({
-      modelKind: options.modelKind,
-      model,
-      cwd: options.cwd,
-      authStorage: options.authStorage,
-      registry: options.registry,
-      tools: options.tools,
-    });
-    try {
-      // oxlint-disable-next-line no-await-in-loop -- fallbacks are intentionally serial to avoid charging multiple providers for one answer.
-      return await runPromptToText(session, prompt, { onDelta, onReset });
-    } catch (error) {
-      onReset?.();
-      const failure = describeFailure(model, error);
-      failures.push(failure);
-      if (failure.scope === "provider") retiredProviders.add(model.provider);
-    } finally {
-      session.dispose();
-    }
-  }
-  throw new NoWorkingModelError(options.modelKind, failures);
+  return runPromptWithFallback(options, prompt, (raw) => raw, { onDelta, onReset });
 }

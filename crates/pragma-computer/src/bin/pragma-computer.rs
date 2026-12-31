@@ -36,6 +36,5 @@ fn main() {
         let _ = stdout.flush();
     }
     let mut backend = native_backend();
-    let stdin = std::io::BufReader::new(std::io::stdin());
-    serve(backend.as_mut(), &ctx, stdin, stdout);
+    serve(backend.as_mut(), &ctx, || std::io::stdin().lock(), stdout);
 }

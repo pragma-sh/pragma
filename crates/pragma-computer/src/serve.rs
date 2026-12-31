@@ -17,10 +17,14 @@ use pragma_constants::ComputerErrorCode;
 use crate::protocol::{HelperOp, HelperRequest, HelperResponse};
 use crate::{failure, ComputerBackend, ComputerResult, Context};
 
-/// Serves requests from `input` until it closes.
-pub fn serve<R, W>(backend: &mut dyn ComputerBackend, ctx: &Context, input: R, output: W)
-where
-    R: BufRead + Send + 'static,
+/// Opens input on the reader thread so the stdin lock never crosses threads.
+pub fn serve<R, W>(
+    backend: &mut dyn ComputerBackend,
+    ctx: &Context,
+    open_input: impl FnOnce() -> R + Send + 'static,
+    output: W,
+) where
+    R: BufRead,
     W: Write + Send + 'static,
 {
     let output = Arc::new(Mutex::new(output));
@@ -29,7 +33,7 @@ where
     let reader_output = Arc::clone(&output);
     let stop = ctx.stop.clone();
     let reader = std::thread::spawn(move || {
-        for line in input.lines() {
+        for line in open_input().lines() {
             let Ok(line) = line else { break };
             if line.trim().is_empty() {
                 continue;
@@ -198,12 +202,8 @@ mod tests {
             screenshots_dir: std::env::temp_dir(),
         };
         let mut backend = FakeBackend::default();
-        serve(
-            &mut backend,
-            &ctx,
-            Cursor::new(input.to_string()),
-            sink.clone(),
-        );
+        let input = input.to_owned();
+        serve(&mut backend, &ctx, move || Cursor::new(input), sink.clone());
         let bytes = sink.0.lock().unwrap().clone();
         String::from_utf8(bytes)
             .unwrap()

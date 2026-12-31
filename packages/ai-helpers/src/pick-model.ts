@@ -329,7 +329,7 @@ function rank(candidates: readonly Candidate[], metric: PrimaryMetric): Model<Ap
  * requested tier and its price ceiling, then return every candidate in
  * selection order.
  *
- * - `fast` prefers non-reasoning models, drops the pool's least capable, and
+ * - `fast` prefers non-reasoning models, defers the pool's least capable, and
  *   ranks on measured throughput under the mid-tier ceiling.
  * - `standard` requires reasoning and ranks capability against price under the
  *   same mid-tier ceiling.
@@ -350,35 +350,44 @@ export function selectModelCandidates(
       matchesKindBase(model, kind) && isModelRecent(model, PICK_MODEL.maxAgeMonths, options.now),
   );
 
-  const preferred =
-    kind === "fast" && eligible.some(matchesFastPreference)
-      ? eligible.filter(matchesFastPreference)
-      : eligible;
-
   const affordable = applyPriceCeiling(
-    preferred.map((model) => ({ model, insight: insightFor(insights, model) })),
+    eligible.map((model) => ({ model, insight: insightFor(insights, model) })),
     priceCeiling(PICK_MODEL[kind].priceAnchor, insights),
   );
   if (affordable.length === 0) return [];
 
-  const pool = kind === "fast" ? applyIntelligenceFloor(affordable) : affordable;
-  return preferCredentialed(rank(pool, metricFor(kind, pool)), options.credentialedProviders);
+  const ranked = (pool: readonly Candidate[]) =>
+    pool.length ? rank(pool, metricFor(kind, pool)) : [];
+  if (kind !== "fast") return fallbackOrder(ranked(affordable), options.credentialedProviders);
+
+  // Speed and benchmark preferences must not remove an entire subscription.
+  const preferred = affordable.filter(({ model }) => matchesFastPreference(model));
+  const pool = applyIntelligenceFloor(preferred.length ? preferred : affordable);
+  const selected = new Set(pool);
+  return fallbackOrder(
+    [...ranked(pool), ...ranked(affordable.filter((candidate) => !selected.has(candidate)))],
+    options.credentialedProviders,
+  );
 }
 
 /**
- * Stable-partition ranked models so providers with stored credentials come
- * first. A no-op when nothing is stored, or when no candidate belongs to a
- * stored provider — in either case the ranking is all the information there is.
+ * Try each connected provider's best model before spending the bounded attempts
+ * on siblings. Preserve rank within each pass and keep ambient keys last.
  */
-function preferCredentialed(
+function fallbackOrder(
   models: Model<Api>[],
   credentialedProviders: readonly string[] | undefined,
 ): Model<Api>[] {
-  if (!credentialedProviders || credentialedProviders.length === 0) return models;
-  const credentialed = new Set(credentialedProviders);
-  const stored = models.filter((model) => credentialed.has(model.provider));
-  if (stored.length === 0 || stored.length === models.length) return models;
-  return [...stored, ...models.filter((model) => !credentialed.has(model.provider))];
+  const stored = new Set(credentialedProviders);
+  const counts = new Map<string, number>();
+  return models
+    .map((model) => {
+      const pass = counts.get(model.provider) ?? 0;
+      counts.set(model.provider, pass + 1);
+      return { model, pass, ambient: Number(!stored.has(model.provider)) };
+    })
+    .toSorted((a, b) => a.ambient - b.ambient || a.pass - b.pass)
+    .map(({ model }) => model);
 }
 
 /**
