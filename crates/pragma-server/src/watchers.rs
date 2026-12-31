@@ -234,7 +234,7 @@ impl WatcherSupervisor {
         let wanted = |tab_id: &str| desired.iter().any(|entry| entry.tab_id == tab_id);
         lock(&self.backoff).retain(|tab_id, _| wanted(tab_id));
         self.log
-            .retain(|key| key.strip_prefix("exit:").is_none_or(&wanted));
+            .retain(|key| key.strip_prefix("exit:").is_none_or(wanted));
     }
 
     /// Drops children that already exited, recording whether they died fast
