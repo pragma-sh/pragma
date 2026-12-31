@@ -1,8 +1,9 @@
-import type { AgentReportPayload } from "@pragma-sh/constants";
+import type { AgentReportPayload, ComputerApproval } from "@pragma-sh/constants";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const isFocusedMock = vi.fn();
+const readConfigMock = vi.fn();
 const isPermissionGrantedMock = vi.fn();
 const listPluginAgentsMock = vi.fn();
 const requestPermissionMock = vi.fn();
@@ -17,6 +18,7 @@ const originalAudioContext = audioWindow.AudioContext;
 const originalWebkitAudioContext = audioWindow.webkitAudioContext;
 
 vi.mock("@/lib/tauri", () => ({
+  readConfig: (...args: unknown[]) => readConfigMock(...args),
   showAgentNotification: (...args: unknown[]) => showAgentNotificationMock(...args),
   resolveAgentApproval: (...args: unknown[]) => resolveAgentApprovalMock(...args),
 }));
@@ -41,6 +43,7 @@ vi.mock("sonner", () => ({
 
 import {
   alertAgent,
+  alertComputerApproval,
   dismissAlertToastsForTab,
   latchAlertedStatus,
   releaseAlertLatch,
@@ -123,6 +126,7 @@ function BlockedAudioContext() {
 describe("alertAgent", () => {
   beforeEach(() => {
     isFocusedMock.mockReset();
+    readConfigMock.mockReset().mockResolvedValue({ contents: "{}" });
     isPermissionGrantedMock.mockReset();
     listPluginAgentsMock.mockReset();
     requestPermissionMock.mockReset();
@@ -192,6 +196,55 @@ describe("alertAgent", () => {
       payload.worktreeId,
       payload.tabId,
     );
+    expect(sendNotificationMock).not.toHaveBeenCalled();
+  });
+
+  const approval: ComputerApproval = {
+    id: "approval-1",
+    caller: { kind: "agentTab", worktreeId: "wt", tabId: "tab" },
+    op: "apps",
+    reason: "Agent wants to use your computer",
+    sensitive: false,
+    requestedAt: Date.now(),
+    expiresAt: Date.now() + 60_000,
+  };
+
+  it("routes a background computer approval to the caller without answering it", async () => {
+    showAgentNotificationMock.mockResolvedValue(true);
+    await alertComputerApproval(approval, "project");
+    expect(showAgentNotificationMock).toHaveBeenCalledWith(
+      approval.reason,
+      "Open Pragma to review the request.",
+      "project",
+      "wt",
+      "tab",
+    );
+    expect(sendNotificationMock).not.toHaveBeenCalled();
+    expect(resolveAgentApprovalMock).not.toHaveBeenCalled();
+  });
+
+  it("honors disabled project notifications for computer approvals", async () => {
+    readConfigMock.mockImplementation(async (scope: string) => ({
+      contents: scope === "project" ? '{"agentStatus":{"notificationsEnabled":false}}' : "{}",
+    }));
+    await alertComputerApproval(approval, "muted-project");
+    expect(showAgentNotificationMock).not.toHaveBeenCalled();
+    expect(sendNotificationMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps sensitive control details out of computer-use banners", async () => {
+    await alertComputerApproval({ ...approval, sensitive: true, reason: "Private control" });
+    expect(sendNotificationMock).toHaveBeenCalledWith({
+      title: "Computer use needs approval",
+      body: "Open Pragma to review the request.",
+    });
+  });
+
+  it("skips banners for an expired or already visible approval", async () => {
+    await alertComputerApproval({ ...approval, expiresAt: 0 });
+    isFocusedMock.mockResolvedValue(true);
+    await alertComputerApproval(approval);
+    expect(showAgentNotificationMock).not.toHaveBeenCalled();
     expect(sendNotificationMock).not.toHaveBeenCalled();
   });
 
@@ -401,18 +454,18 @@ describe("alert latch", () => {
     expect(shouldAlertForStatus(done)).toBe(true);
   });
 
-  it("notifies for each command approval request", () => {
+  it.each(["command", "question"] as const)("notifies for each distinct %s request", (kind) => {
     const tabId = `tab-${crypto.randomUUID()}`;
     const first = report({
       tabId,
       status: "attention",
-      attentionKind: "command",
+      attentionKind: kind,
       requestId: "req-1",
     });
     const second = report({
       tabId,
       status: "attention",
-      attentionKind: "command",
+      attentionKind: kind,
       requestId: "req-2",
     });
 

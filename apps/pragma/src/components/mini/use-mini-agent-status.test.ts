@@ -8,9 +8,12 @@ import type { AgentNotificationClick } from "@/lib/tauri";
 
 const mocks = vi.hoisted(() => ({
   alert: vi.fn(),
+  focused: true,
   clicked: (_payload: AgentNotificationClick) => {},
   report: (_payload: AgentReportPayload) => {},
 }));
+
+vi.mock("@/lib/window-focus", () => ({ useWindowFocused: () => mocks.focused }));
 
 vi.mock("@/lib/tauri", () => ({
   markAgentsSeen: vi.fn().mockResolvedValue(undefined),
@@ -44,7 +47,28 @@ vi.mock("@/state/agent-status-store", () => ({
 }));
 
 describe("Mini notification navigation", () => {
-  beforeEach(() => mocks.alert.mockClear());
+  beforeEach(() => {
+    mocks.focused = true;
+    mocks.alert.mockClear();
+  });
+
+  it("alerts for the selected tab while the window is in the background", () => {
+    const tab = createMiniTab({ kind: "home" }, "/home");
+    const { rerender } = renderHook(() => useMiniAgentStatus([tab], tab.id, vi.fn()));
+    const payload: AgentReportPayload = {
+      agent: "codex",
+      status: "attention",
+      attentionKind: "question",
+      worktreeId: tab.worktreeId,
+      tabId: tab.id,
+    };
+    act(() => mocks.report(payload));
+    expect(mocks.alert).not.toHaveBeenCalled();
+    mocks.focused = false;
+    rerender();
+    act(() => mocks.report({ ...payload, requestId: "new" }));
+    expect(mocks.alert).toHaveBeenCalledTimes(1);
+  });
 
   it("selects the exact home tab and ignores other windows and closed tabs", () => {
     const first = createMiniTab({ kind: "home" }, "/home");

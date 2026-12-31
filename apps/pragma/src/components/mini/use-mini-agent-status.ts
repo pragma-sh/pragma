@@ -3,6 +3,7 @@ import { useEffect, useRef } from "react";
 import type { AgentReportPayload } from "@pragma-sh/constants";
 
 import { type MiniTab } from "@/components/mini/mini-tabs";
+import { useWindowFocused } from "@/lib/window-focus";
 import { tabTitle } from "@/components/tabs/tab-label";
 import {
   alertAgent,
@@ -39,9 +40,10 @@ export function useMiniAgentStatus(
   onActivateTab: (tabId: string) => void,
 ): void {
   const tabsRef = useRef(new Map<string, MiniTab>());
-  const activeRef = useRef(activeTabId);
+  const viewedTabId = useWindowFocused() ? activeTabId : null;
+  const activeRef = useRef(viewedTabId);
   tabsRef.current = new Map(tabs.map((tab) => [tab.id, tab]));
-  activeRef.current = activeTabId;
+  activeRef.current = viewedTabId;
   const activateRef = useRef(onActivateTab);
   activateRef.current = onActivateTab;
 
@@ -68,11 +70,11 @@ export function useMiniAgentStatus(
 
   // Viewing a tab acknowledges its finished agents, here and on the server.
   useEffect(() => {
-    if (!activeTabId) return;
-    clearDoneStatusForTab(activeTabId);
-    dismissAlertToastsForTab(activeTabId);
-    void markAgentsSeen(activeTabId).catch(() => undefined);
-  }, [activeTabId]);
+    if (!viewedTabId) return;
+    clearDoneStatusForTab(viewedTabId);
+    dismissAlertToastsForTab(viewedTabId);
+    void markAgentsSeen(viewedTabId).catch(() => undefined);
+  }, [viewedTabId]);
 
   // A closed (or re-homed) tab drops its dots and alert latches.
   const knownIds = useRef(new Set<string>());

@@ -50,14 +50,14 @@ Official references:
 
 | Codex hook                      | Script event     | Pragma behavior                                                                                                             |
 | ------------------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `SessionStart`                  | `cleared`        | Reports `session-id` when the conversation changes, then clears stale status, watcher, and child markers                    |
+| `SessionStart`                  | `cleared`        | Clears stale state on a session switch. Same-session compaction preserves the watcher                                       |
 | `UserPromptSubmit`              | `started`        | Reports `session-id` when the conversation changes, then running; first prompt derives `session-name`; starts abort watcher |
-| `Stop`                          | `stopped`        | Reports done only with an active turn marker and no active children                                                         |
+| `Stop`                          | `stopped`        | Reports done only for the active turn with no active children                                                               |
 | `SubagentStart`                 | `subagent-start` | Tracks child by `agent_id`, reasserts running                                                                               |
 | `SubagentStop`                  | `subagent-stop`  | Removes only matching child; parent `Stop` owns done                                                                        |
 | `PermissionRequest`             | `permission`     | Reports command attention and blocks for finite remote decision                                                             |
-| `PostToolUse`                   | `running`        | Reasserts running after approved tool completes                                                                             |
-| Transcript `request_user_input` | abort watcher    | Reports single-question attention; watcher returns remote answers as TUI keys                                               |
+| `PostToolUse`                   | `running`        | Reasserts running unless a question or command needs attention                                                              |
+| Transcript `request_user_input` | abort watcher    | Reports single and multi-question attention. Also supports `request_user_input_async`                                       |
 | Transcript `agent_message`      | abort watcher    | Streams each completed assistant message (raw Markdown) mid-turn                                                            |
 
 `SubagentStart` also emits a system message with marker-derived
@@ -156,6 +156,12 @@ are suppressed to preserve its attention. Each verdict releases the lock and res
 running only if its turn still owns the active marker; a late decision after abort must
 not revive the old turn. Locks are scoped by turn so an old waiter cannot block a new one.
 
+**Async questions (observed on 0.180.0).** A direct `request_user_input_async`
+uses `title` and optional string options. Its immediate `{"accepted":true}` output
+acknowledges delivery. Keep attention through tool and child activity until a user
+message or turn end. A command approval takes priority and the watcher restores any
+pending question afterwards. Retry a failed report even when the rollout is idle.
+
 **Code mode (0.153+).** Codex now runs every tool through one `custom_tool_call` named
 `exec` whose JavaScript `input` calls `tools.<name>({...})`, resolved by a matching
 `custom_tool_call_output`. `questions.ts` finds `tools.request_user_input(` in that input,
@@ -207,10 +213,12 @@ per-tab watcher **before** the slow `report started`/`session-name`/`content_mes
 pragma-cli round-trips. Codex kills the in-flight `UserPromptSubmit` hook when the turn is
 aborted, and an ESC can land within milliseconds of the prompt — starting the watcher at the
 end of the handler meant a fast abort killed the hook first and the `turn_aborted` marker was
-never scanned, leaving the status `running` forever. The watcher scans only bytes after that
-offset for the unescaped `"type":"turn_aborted"` marker. Old aborts and escaped copies inside tool output cannot clear
-new turns. Turn token ownership, watcher replacement, and a 24-hour backstop prevent stale
-processes from clearing later work.
+never scanned, leaving the status `running` forever. The watcher waits for late file creation and only rescans when
+the rollout size changes. `turnSnapshot` reads top-level events from that offset,
+ignores other turn ids, and accepts a matching `task_complete` as a fallback for
+a missed Stop or orphaned child. The shell keeps a byte search for aborts when
+Bun is missing. A same-session `compact` keeps the watcher alive. Late Stop
+hooks must check marker ownership before cleanup.
 
 Codex exposes no `SessionEnd` hook. Pragma watcher runs for exact launched session and reports
 `cleared` in `finally` when session exits. Direct Codex processes launched outside Pragma are

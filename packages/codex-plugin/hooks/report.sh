@@ -33,10 +33,18 @@ bun_bin="$(command -v bun 2>/dev/null || true)"
 parser="$(dirname "$0")/parse.ts"
 interrupt_pattern='"type":"turn_aborted"'
 
+owns_turn() {
+  [ -n "$1" ] && [ "$(cat "$marker" 2>/dev/null)" = "$1" ]
+}
+
+approval_pending() {
+  [ -d "${state_prefix}.approval-$(safe_id "$1")" ]
+}
+
 report() {
-  # Parallel tools and children must not clear another command's approval.
-  if [ "${1:-}" = started ] && [ -f "$marker" ] &&
-    [ -d "${state_prefix}.approval-$(safe_id "$(cat "$marker" 2>/dev/null)")" ]; then
+  # Tool completions and children can run while a question is still open.
+  if [ "${1:-}" = started ] &&
+    { [ -f "$question_file" ] || approval_pending "$(cat "$marker" 2>/dev/null)"; }; then
     return 0
   fi
   "$pragma_cli" agent report --agent "$agent" "$@" >/dev/null 2>&1 || true
@@ -49,11 +57,6 @@ message_ts_ms() {
 json_field() {
   [ -n "$bun_bin" ] || return 0
   printf '%s' "$2" | "$bun_bin" "$parser" json-field "$1" 2>/dev/null
-}
-
-json_value() {
-  [ -n "$bun_bin" ] || return 0
-  printf '%s' "$2" | "$bun_bin" "$parser" json-value "$1" 2>/dev/null
 }
 
 content_message() {
@@ -137,33 +140,35 @@ transcript_offset() {
   fi
 }
 
-interrupted_since() {
+turn_snapshot() {
   path="$1"
   offset="$2"
-  [ -n "$path" ] && [ -f "$path" ] || return 1
-  tail -c "+$((offset + 1))" "$path" 2>/dev/null | grep -q "$interrupt_pattern"
-}
-
-question_snapshot() {
-  path="$1"
-  offset="$2"
-  [ -n "$bun_bin" ] && [ -n "$path" ] && [ -f "$path" ] || return 0
-  "$bun_bin" "$parser" question-snapshot "$path" "$offset" 2>/dev/null
+  [ -n "$path" ] && [ -f "$path" ] || return 0
+  if [ -n "$bun_bin" ]; then
+    "$bun_bin" "$parser" turn-snapshot "$path" "$offset" "$3" 2>/dev/null
+  elif tail -c "+$((offset + 1))" "$path" 2>/dev/null | grep -q "$interrupt_pattern"; then
+    echo aborted
+  fi
 }
 
 sync_question() {
-  transcript="$1"
-  offset="$2"
-  snapshot="$(question_snapshot "$transcript" "$offset")"
-  state="$(json_field state "$snapshot")"
+  snapshot="$1"
+  token="$2"
   current="$(cat "$question_file" 2>/dev/null || true)"
-  if [ "$state" = "pending" ]; then
-    request_id="$(json_field requestId "$snapshot")"
-    [ -n "$request_id" ] || return 0
-    [ "$request_id" = "$current" ] && return 0
-    multi="$(json_value questions "$snapshot")"
-    question="$(json_field question "$snapshot")"
-    options="$(json_value options "$snapshot")"
+  if [ "$snapshot" != none ]; then
+    # Never evaluate rollout text as shell code. The question consumes the
+    # remainder after the id and the two single-line JSON values.
+    {
+      IFS= read -r request_id
+      IFS= read -r multi
+      IFS= read -r options
+      question="$(cat)"
+    } <<EOF
+$snapshot
+EOF
+    [ -n "$request_id" ] && [ "$request_id" != "$current" ] || return 0
+    owns_turn "$token" && ! approval_pending "$token" || return 0
+    printf '%s' "$request_id" >"$question_file"
     reported=""
     if [ "$multi" != "null" ] && [ -n "$multi" ]; then
       # An installed pragma-cli older than this hook rejects `--questions`, and
@@ -175,10 +180,11 @@ sync_question() {
       fi
     fi
     if [ -z "$reported" ]; then
-      report attention --kind question --question "$question" --options "${options:-[]}" --request-id "$request_id"
+      # Retry on the next poll if the CLI or host was temporarily unavailable.
+      "$pragma_cli" agent report --agent "$agent" attention --kind question --question "$question" \
+        --options "${options:-[]}" --request-id "$request_id" >/dev/null 2>&1 || rm -f "$question_file"
     fi
-    printf '%s' "$request_id" >"$question_file"
-  elif [ "$state" = "none" ] && [ -n "$current" ]; then
+  elif [ -n "$current" ] && owns_turn "$token"; then
     rm -f "$question_file"
     report started
   fi
@@ -208,7 +214,8 @@ start_abort_watcher() {
   transcript="$1"
   token="$2"
   offset="$3"
-  [ -n "$transcript" ] && [ -f "$transcript" ] || return 0
+  # Codex can supply the path before it creates the rollout.
+  [ -n "$transcript" ] || return 0
   stop_watcher
   nohup sh "$0" __watch "$transcript" "$token" "$offset" >/dev/null 2>&1 &
   echo "$!" >"$watcher_file"
@@ -224,19 +231,32 @@ watch_abort() {
   token="$2"
   offset="$3"
   started_at="$(date +%s)"
+  last_size=""
+  snapshot=""
   while :; do
-    current="$(cat "$marker" 2>/dev/null || true)"
-    [ "$current" = "$token" ] || exit 0
-    if interrupted_since "$transcript" "$offset"; then
-      current="$(cat "$marker" 2>/dev/null || true)"
-      [ "$current" = "$token" ] || exit 0
-      rm -f "$marker" "$offset_file" "$watcher_file" "$question_file" "$messages_file"
-      rm -rf "$subagent_dir"
-      report cleared
-      exit 0
+    owns_turn "$token" || exit 0
+    # Rollouts are append-only. While Codex waits on the user (or a long
+    # tool), reuse the snapshot but keep retrying an undelivered question.
+    size="$(transcript_offset "$transcript")"
+    if [ "$size" != "$last_size" ]; then
+      snapshot="$(turn_snapshot "$transcript" "$offset" "$token")"
+      owns_turn "$token" || exit 0
+      [ -z "$snapshot" ] || last_size="$size"
+      if [ "$snapshot" != aborted ]; then
+        sync_messages "$transcript" "$offset" "$token"
+      fi
+      case "$snapshot" in
+        aborted|completed)
+          # A missed Stop (or an orphaned child marker) must not strand a turn.
+          owns_turn "$token" || exit 0
+          rm -f "$marker" "$offset_file" "$watcher_file" "$question_file" "$messages_file"
+          rm -rf "$subagent_dir"
+          if [ "$snapshot" = aborted ]; then report cleared; else report stopped; fi
+          exit 0
+          ;;
+      esac
     fi
-    sync_messages "$transcript" "$offset" "$token"
-    sync_question "$transcript" "$offset"
+    [ -z "$snapshot" ] || sync_question "$snapshot" "$token"
     now="$(date +%s)"
     [ $((now - started_at)) -lt "$watch_max" ] || exit 0
     sleep "$watch_interval"
@@ -252,6 +272,11 @@ case "${1:-}" in
     # `codex resume <id>` accepts); read it before clearing the turn state.
     input="$(cat)"
     session_id="$(json_field session_id "$input")"
+    # Automatic compaction continues the same turn without another prompt.
+    if [ -f "$marker" ] && [ "$(json_field source "$input")" = compact ] &&
+      { [ -z "$session_id" ] || [ "$session_id" = "$(cat "$session_id_file" 2>/dev/null)" ]; }; then
+      exit 0
+    fi
     clear_state
     rm -f "$session_name_marker"
     report_session_id "$session_id"
@@ -281,6 +306,7 @@ case "${1:-}" in
     # A prompt is the second authoritative conversation signal (after
     # SessionStart), covering a plugin loaded mid-session.
     report_session_id "$session_id"
+    owns_turn "$token" || exit 0
     report started
     if [ -n "$prompt" ]; then
       report_session_name_once "$prompt"
@@ -288,11 +314,15 @@ case "${1:-}" in
     fi
     ;;
   stopped)
-    [ -f "$marker" ] || exit 0
+    token="$(cat "$marker" 2>/dev/null)" || exit 0
     input="$(cat)"
+    turn_id="$(json_field turn_id "$input")"
+    [ -z "$turn_id" ] || [ "$turn_id" = "$token" ] || exit 0
     transcript="$(json_field transcript_path "$input")"
     offset="$(cat "$offset_file" 2>/dev/null || echo 0)"
-    if interrupted_since "$transcript" "$offset"; then
+    snapshot="$(turn_snapshot "$transcript" "$offset" "$token")"
+    owns_turn "$token" || exit 0
+    if [ "$snapshot" = aborted ]; then
       clear_state
       report cleared
       exit 0
@@ -301,7 +331,6 @@ case "${1:-}" in
       report started
       exit 0
     fi
-    token="$(cat "$marker" 2>/dev/null || echo unknown)"
     stop_watcher
     # Final transcript sync catches messages the watcher had not polled yet,
     # and lands the reply BEFORE the done report so consumers stream in order.
@@ -314,6 +343,7 @@ case "${1:-}" in
         content_message assistant "$reply" "codex-${token}-assistant"
       fi
     fi
+    owns_turn "$token" || exit 0
     rm -f "$marker" "$offset_file" "$question_file" "$messages_file"
     report stopped
     ;;
@@ -370,6 +400,8 @@ case "${1:-}" in
     [ "$(cat "$marker" 2>/dev/null || true)" = "$permission_token" ] || exit 0
     command_text="$(extract_command "$input")"
     request_id="${agent}-$(safe_id "${tab}-${turn_id:-$(date +%s)}-$$")"
+    # Re-publish any still-open question after the command releases attention.
+    rm -f "$question_file"
     report attention --kind command --command "$command_text" --request-id "$request_id"
     verdict="$("$pragma_cli" agent await-decision \
       --agent "$agent" --request-id "$request_id" --timeout "$approval_timeout" 2>/dev/null || true)"

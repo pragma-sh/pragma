@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { deferred } from "@/test/deferred";
 
 const isFocusedMock = vi.fn<() => Promise<boolean>>();
 const presenceMock = vi.fn<(payload: { focused: boolean }) => Promise<void>>();
@@ -127,6 +128,16 @@ describe("startGatewayPresenceReporting", () => {
 
     focusListener?.({ payload: true });
     await expect(reported(3)).resolves.toEqual([true, false, true]);
+  });
+
+  it("ignores a stale initial focus result when the app has already lost focus", async () => {
+    const initial = deferred<boolean>();
+    isFocusedMock.mockReturnValue(initial.promise);
+    await start();
+    focusListener?.({ payload: false });
+    initial.resolve(true);
+    await expect(reported(1)).resolves.toEqual([false]);
+    expect(window.setInterval).not.toHaveBeenCalled();
   });
 
   it("starts hidden when the window is not on screen at launch", async () => {
