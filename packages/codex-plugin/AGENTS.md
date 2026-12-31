@@ -108,9 +108,10 @@ flat `event_msg`/`agent_message`. `parse.ts` reads both (re-verified on 0.160.0,
 detects aborts syncs those lines every poll (`sync_messages`), so interim replies reach
 Pragma chat consumers (mobile) while the turn is still running instead of one bubble after
 `Stop`. Message ids are `codex-<turn>-assistant-<index>` with a zero-padded index (same-poll
-batches share a timestamp; consumers tiebreak by id). A sent-count state file dedupes
-across polls and across the final sync that `stopped` performs before reporting done —
-so the reply event always precedes the `stopped` report. `Stop`'s `last_assistant_message`
+batches share a timestamp; consumers tiebreak by id). The watcher and `Stop` hold the same
+turn-scoped lock through the sent-count update, CLI delivery and final cleanup. Killing
+the watcher shell alone leaves its pipeline running, so an overlapping final sync can
+send the same reply twice or report completion before delivery. `Stop`'s `last_assistant_message`
 remains only as a fallback when no transcript (or no Bun) is available; it reuses the
 unindexed `codex-<turn>-assistant` id. Rollout granularity is per completed message —
 Codex does not persist token deltas to the rollout, so this is the finest streaming the

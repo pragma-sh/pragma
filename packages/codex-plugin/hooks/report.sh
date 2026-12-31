@@ -190,6 +190,37 @@ EOF
   fi
 }
 
+# Killing the watcher shell does not stop an in-flight Bun | pragma-cli
+# pipeline. Serialize the whole delivery (including the sent-count update)
+# and turn cleanup with Stop, then recheck ownership after waiting.
+lock_sync() {
+  sync_lock="${state_prefix}.sync-$(safe_id "$1")"
+  attempts=0
+  while ! mkdir "$sync_lock" 2>/dev/null; do
+    owns_turn "$1" || exit 0
+    # Reclaim a dead hook's lock without taking it from a slow delivery.
+    owner="$(cat "$sync_lock/pid" 2>/dev/null)"
+    case "$owner" in
+      ''|*[!0-9]*) [ "$attempts" -lt 5 ] || rmdir "$sync_lock" 2>/dev/null || true ;;
+      *) kill -0 "$owner" 2>/dev/null || unlock_sync ;;
+    esac
+    # Leave room inside Stop's 10s hook timeout.
+    attempts=$((attempts + 1))
+    [ "$attempts" -lt 120 ] || exit 0
+    sleep 0.05
+  done
+  trap unlock_sync 0
+  trap 'exit 0' HUP INT TERM
+  printf '%s' "$$" >"$sync_lock/pid"
+  owns_turn "$1" || exit 0
+}
+
+unlock_sync() {
+  rm -f "$sync_lock/pid"
+  rmdir "$sync_lock" 2>/dev/null || true
+  trap - 0 HUP INT TERM
+}
+
 # Streams completed assistant messages out of the turn-scoped rollout window.
 # Codex records one unescaped `event_msg`/`agent_message` line per finished
 # assistant message (raw Markdown), so interim replies reach Pragma while the
@@ -240,7 +271,7 @@ watch_abort() {
     size="$(transcript_offset "$transcript")"
     if [ "$size" != "$last_size" ]; then
       snapshot="$(turn_snapshot "$transcript" "$offset" "$token")"
-      owns_turn "$token" || exit 0
+      lock_sync "$token"
       [ -z "$snapshot" ] || last_size="$size"
       if [ "$snapshot" != aborted ]; then
         sync_messages "$transcript" "$offset" "$token"
@@ -255,8 +286,13 @@ watch_abort() {
           exit 0
           ;;
       esac
+      [ -z "$snapshot" ] || sync_question "$snapshot" "$token"
+      unlock_sync
+    elif [ -n "$snapshot" ] && [ "$snapshot" != none ] && [ ! -f "$question_file" ]; then
+      lock_sync "$token"
+      sync_question "$snapshot" "$token"
+      unlock_sync
     fi
-    [ -z "$snapshot" ] || sync_question "$snapshot" "$token"
     now="$(date +%s)"
     [ $((now - started_at)) -lt "$watch_max" ] || exit 0
     sleep "$watch_interval"
@@ -321,7 +357,7 @@ case "${1:-}" in
     transcript="$(json_field transcript_path "$input")"
     offset="$(cat "$offset_file" 2>/dev/null || echo 0)"
     snapshot="$(turn_snapshot "$transcript" "$offset" "$token")"
-    owns_turn "$token" || exit 0
+    lock_sync "$token"
     if [ "$snapshot" = aborted ]; then
       clear_state
       report cleared

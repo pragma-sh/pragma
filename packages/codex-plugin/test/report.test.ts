@@ -411,6 +411,48 @@ describe("report.sh", () => {
     expect(reports().at(-1)).toBe("agent report --agent codex stopped");
   });
 
+  it("waits for an in-flight watcher delivery before reporting stopped", async () => {
+    const current = transcript();
+    writeFileSync(
+      join(binDir, "pragma-cli"),
+      `#!/usr/bin/env sh
+case "$*" in
+  *codex-turn-1-assistant-000*)
+    touch "$TMPDIR/delivering"
+    sleep 0.75
+    ;;
+esac
+printf '%s\\n' "$*" >> "$PRAGMA_TEST_LOG"
+`,
+      { mode: 0o755 },
+    );
+    run("started", { stdin: current.input });
+    appendFileSync(
+      current.path,
+      JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "Done" } }) +
+        "\n",
+    );
+    const delivering = () => existsSync(join(tmpEnvDir, "delivering"));
+    await waitFor(delivering);
+    expect(delivering()).toBe(true);
+    run("stopped", { stdin: current.input });
+    expect(messages().filter((message) => message.role === "assistant")).toEqual([
+      expect.objectContaining({ id: "codex-turn-1-assistant-000", text: "Done" }),
+    ]);
+    expect(calls().at(-1)).toBe("agent report --agent codex stopped");
+  });
+
+  it("finishes a turn when a dead hook left its sync lock behind", () => {
+    const stdin = JSON.stringify({ turn_id: "orphaned" });
+    run("started", { stdin });
+    const lock = join(tmpEnvDir, `pragma-cli-codex-${TAB_ID}.sync-orphaned`);
+    mkdirSync(lock);
+    writeFileSync(join(lock, "pid"), "2147483647");
+    run("stopped", { stdin });
+    expect(reports().at(-1)).toBe("agent report --agent codex stopped");
+    expect(existsSync(lock)).toBe(false);
+  });
+
   it("does not emit stopped without a prior start", () => {
     expect(run("stopped")).toEqual([]);
   });
