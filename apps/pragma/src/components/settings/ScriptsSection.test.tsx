@@ -53,6 +53,35 @@ describe("ProjectScriptsSection", () => {
     expect(JSON.parse(contents)).not.toHaveProperty("teardown");
   });
 
+  it("keeps an edit made the moment the lists appear", async () => {
+    let resolveRead!: (document: unknown) => void;
+    readProjectScriptsFile.mockReturnValue(new Promise((resolve) => (resolveRead = resolve)));
+    render(<ProjectScriptsSection projectId="p" projectName="repo" />);
+
+    // Outside `act`, React commits before it runs effects, as in the real app.
+    // The observer hands over the textarea inside that gap.
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", false);
+    let teardown: HTMLTextAreaElement;
+    try {
+      teardown = await new Promise<HTMLTextAreaElement>((resolve) => {
+        new MutationObserver((_, observer) => {
+          const element = document.querySelector<HTMLTextAreaElement>("#project-scripts-teardown");
+          if (!element) return;
+          observer.disconnect();
+          resolve(element);
+        }).observe(document.body, { childList: true, subtree: true });
+        resolveRead({ exists: true, contents: JSON.stringify(FILE), path: "x" });
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    fireEvent.change(teardown, { target: { value: "docker compose stop" } });
+
+    expect(teardown).toHaveValue("docker compose stop");
+    fireEvent.blur(teardown);
+    await waitFor(() => expect(writeProjectScriptsFile).toHaveBeenCalledTimes(1));
+  });
+
   it("shows a broken file instead of offering to overwrite it", async () => {
     readProjectScriptsFile.mockResolvedValue({ exists: true, contents: "{ nope", path: "x" });
 
