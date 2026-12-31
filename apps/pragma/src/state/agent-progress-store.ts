@@ -40,6 +40,9 @@ export interface AgentProgress extends AgentProgressEstimate {
   updatedAt: number;
 }
 
+/** Every agent's latest estimate; look one up with {@link agentProgressKey}. */
+export type AgentProgressSnapshot = ReadonlyMap<string, AgentProgress>;
+
 /** What the tracker remembers of one agent's transcript. */
 interface Transcript {
   firstPrompt: string | null;
@@ -52,14 +55,17 @@ interface Transcript {
 const RECENT_TOOL_LIMIT = 5;
 
 const progressByKey = new Map<string, AgentProgress>();
+/** Immutable copy of {@link progressByKey}, replaced on every change. */
+let progressSnapshot: AgentProgressSnapshot = new Map();
 const listeners = new Set<() => void>();
 
 /** Stable key for one agent in one tab. */
-function agentProgressKey(worktreeId: string, tabId: string, agent: string): string {
+export function agentProgressKey(worktreeId: string, tabId: string, agent: string): string {
   return `${worktreeId}\0${tabId}\0${agent}`;
 }
 
 function notify(): void {
+  progressSnapshot = new Map(progressByKey);
   for (const listener of listeners) listener();
 }
 
@@ -88,11 +94,12 @@ export function useAgentProgress(
   );
 }
 
-/** The sidebar label for an activity id, e.g. `coding` → `Coding`. */
-export function agentActivityLabel(activity: string): string {
-  return (
-    constants.system1.agentProgress.activities.find((option) => option.id === activity)?.label ??
-    activity
+/** React hook for every agent's latest estimate at once. */
+export function useAgentProgressSnapshot(): AgentProgressSnapshot {
+  return useSyncExternalStore(
+    subscribe,
+    () => progressSnapshot,
+    () => progressSnapshot,
   );
 }
 

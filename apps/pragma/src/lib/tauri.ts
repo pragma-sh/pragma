@@ -4,6 +4,8 @@ import type {
   CiWatch,
   CiWatchMode,
   AgentProgressEstimate,
+  AgentTraySnapshot,
+  AgentTrayTarget,
   ComputerActivityEvent,
   ComputerActivitySnapshot,
   ComputerPermissions,
@@ -335,6 +337,48 @@ export function onAgentNotificationClick(
     "pragma:agent-notification-clicked",
     (event) => handler(event.payload),
   );
+}
+
+/** Publishes the agents the menu bar / tray icon lists; also sets the macOS dock badge. */
+export function setAgentTray(snapshot: AgentTraySnapshot): Promise<void> {
+  return invoke("set_agent_tray", { snapshot });
+}
+
+/** The agents last published with {@link setAgentTray}, for a tray popover that just loaded. */
+export function agentTraySnapshot(): Promise<AgentTraySnapshot> {
+  return invoke<AgentTraySnapshot>("agent_tray_snapshot");
+}
+
+/** Subscribes the tray popover to each newly published snapshot. */
+export function onAgentTraySnapshot(
+  handler: (snapshot: AgentTraySnapshot) => void,
+): Promise<UnlistenFn> {
+  return getCurrentWebviewWindow().listen<AgentTraySnapshot>(
+    constants.agentTray.snapshotEvent,
+    (event) => handler(event.payload),
+  );
+}
+
+/** Raises the main window, on the agent's tab when a target is given. */
+export function openAgentTrayTarget(target: AgentTrayTarget | null): Promise<void> {
+  return invoke("open_agent_tray_target", { target });
+}
+
+/** Subscribes the main window to agents chosen in the tray. */
+export function onAgentTrayOpen(handler: (target: AgentTrayTarget) => void): Promise<UnlistenFn> {
+  return getCurrentWebviewWindow().listen<AgentTrayTarget>(constants.agentTray.openEvent, (event) =>
+    handler(event.payload),
+  );
+}
+
+/** Fits the tray popover window to its content; the first call after opening shows it. */
+export function setAgentTrayHeight(height: number): Promise<void> {
+  return invoke("set_agent_tray_height", { height });
+}
+
+/** Dismisses the tray popover. */
+export function hideAgentTray(): Promise<void> {
+  return invoke("hide_agent_tray");
 }
 
 /**

@@ -4,11 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentMessage, AgentProgressEstimate, AgentStatus } from "@pragma-sh/constants";
 
 import type { AgentProgressInput } from "@/lib/tauri";
-import {
-  agentActivityLabel,
-  AgentProgressTracker,
-  useAgentProgress,
-} from "@/state/agent-progress-store";
+import { AgentProgressTracker, useAgentProgress } from "@/state/agent-progress-store";
 import { deferred } from "@/test/deferred";
 
 vi.mock("@/lib/tauri", () => ({
@@ -219,12 +215,5 @@ describe("AgentProgressTracker", () => {
       prompt: "New task",
       followUp: null,
     });
-  });
-});
-
-describe("agentActivityLabel", () => {
-  it("maps a shared activity id to its label and passes unknown ids through", () => {
-    expect(agentActivityLabel("coding")).toBe("Coding");
-    expect(agentActivityLabel("mystery")).toBe("mystery");
   });
 });

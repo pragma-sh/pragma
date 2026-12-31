@@ -25,6 +25,7 @@
 //!   spawning a child without flashing a console window.
 //! - [`shell`] — resolving the interactive shell a PTY should launch.
 //! - [`signals`] — observing a request to terminate before exiting.
+//! - [`tray`] — whether a menu bar / system tray icon can be created.
 //! - [`wsl`] — enumerating the WSL distributions a machine has installed.
 
 pub mod descriptors;
@@ -40,4 +41,5 @@ pub mod power;
 pub mod process;
 pub mod shell;
 pub mod signals;
+pub mod tray;
 pub mod wsl;

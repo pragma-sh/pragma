@@ -18,12 +18,7 @@ import {
   ContextMenuSubContent,
   ContextMenuSubTrigger,
 } from "@/components/ui/context-menu";
-
-/** Projects and their visible worktrees, as the mini window knows them. */
-export interface MiniProjectCatalog {
-  projects: Project[];
-  worktrees: Record<string, Worktree[]>;
-}
+import type { ProjectCatalog } from "@/lib/project-catalog";
 
 /** Where a tab can be re-homed to, and the directory its new shell starts in. */
 export interface MiniDestination {
@@ -45,7 +40,7 @@ export function MiniLocationMenu({
   onSelect,
 }: {
   tab: MiniTab;
-  catalog: MiniProjectCatalog;
+  catalog: ProjectCatalog;
   homeDir: string | null;
   onOpen: () => void;
   onSelect: (destination: MiniDestination) => void;

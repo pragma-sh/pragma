@@ -8,6 +8,7 @@
     "app",
     "window",
     "miniWindow",
+    "agentTray",
     "editorLaunchers",
     "scripts",
     "agents",
@@ -47,6 +48,9 @@
     },
     "miniWindow": {
       "$ref": "#/definitions/MiniWindow"
+    },
+    "agentTray": {
+      "$ref": "#/definitions/AgentTrayDefaults"
     },
     "editorLaunchers": {
       "$ref": "#/definitions/EditorLaunchers"
@@ -2721,6 +2725,135 @@
         "minHeight": {
           "type": "integer",
           "minimum": 1
+        }
+      }
+    },
+    "AgentTrayDefaults": {
+      "title": "AgentTrayDefaults",
+      "description": "The menu bar / system tray icon that lists running agents: a popover window on macOS and Windows, a native menu on Linux.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "windowLabel",
+        "snapshotEvent",
+        "openEvent",
+        "width",
+        "maxHeight",
+        "sections",
+        "emptyText",
+        "openAppTitle"
+      ],
+      "properties": {
+        "windowLabel": {
+          "description": "Tauri label of the popover window; the frontend renders the tray UI when its window carries it.",
+          "type": "string",
+          "minLength": 1
+        },
+        "snapshotEvent": {
+          "description": "Tauri event carrying each new AgentTraySnapshot to the popover.",
+          "type": "string",
+          "minLength": 1
+        },
+        "openEvent": {
+          "description": "Tauri event telling the main window which agent tab (AgentTrayTarget) to open.",
+          "type": "string",
+          "minLength": 1
+        },
+        "width": {
+          "description": "Popover width in logical px.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "maxHeight": {
+          "description": "Tallest the popover grows in logical px before its list scrolls.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "sections": {
+          "description": "Agent groups, top to bottom.",
+          "type": "array",
+          "items": { "$ref": "#/definitions/AgentTraySection" }
+        },
+        "emptyText": {
+          "description": "Shown when no agent is reporting.",
+          "type": "string",
+          "minLength": 1
+        },
+        "openAppTitle": {
+          "description": "Label of the action that raises the main window.",
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "AgentTraySection": {
+      "title": "AgentTraySection",
+      "description": "One group of agents in the tray, by status.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "title"],
+      "properties": {
+        "status": { "$ref": "#/definitions/AgentStatus" },
+        "title": { "type": "string", "minLength": 1 }
+      }
+    },
+    "AgentTrayTarget": {
+      "title": "AgentTrayTarget",
+      "description": "The agent tab a tray entry opens.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["projectId", "worktreeId", "tabId"],
+      "properties": {
+        "projectId": { "type": "string" },
+        "worktreeId": { "type": "string" },
+        "tabId": { "type": "string" }
+      }
+    },
+    "AgentTrayItem": {
+      "title": "AgentTrayItem",
+      "description": "One agent as the tray lists it, already resolved to display text by the main window.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target",
+        "agent",
+        "agentName",
+        "projectName",
+        "worktreeName",
+        "status",
+        "label",
+        "progress"
+      ],
+      "properties": {
+        "target": { "$ref": "#/definitions/AgentTrayTarget" },
+        "agent": { "description": "Runtime id the agent reports with.", "type": "string" },
+        "agentName": { "type": "string" },
+        "iconSrc": { "description": "Webview-loadable icon URL.", "type": ["string", "null"] },
+        "projectName": { "type": "string" },
+        "worktreeName": { "type": "string" },
+        "status": { "$ref": "#/definitions/AgentStatus" },
+        "label": {
+          "description": "What the agent is doing, worded as in the sidebar.",
+          "type": "string"
+        },
+        "progress": {
+          "description": "Estimated fraction of the task complete.",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "AgentTraySnapshot": {
+      "title": "AgentTraySnapshot",
+      "description": "Every agent the tray lists. The main window publishes it whenever it changes.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["items"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/AgentTrayItem" }
         }
       }
     },

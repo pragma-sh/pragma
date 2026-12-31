@@ -11,12 +11,15 @@ import "@/lib/brand-icons";
 import "./index.css";
 import { CursorOverlay } from "@/components/computer-use/CursorOverlay";
 import { MiniApp } from "@/components/mini/MiniApp";
+import { TrayApp } from "@/components/tray/TrayApp";
 import { parseComputerWindowRoute } from "@/lib/computer-window";
 import { isMiniWindowLabel } from "@/lib/mini-window";
 import App from "./App.tsx";
 
 /** A Pragma Mini window runs the same bundle and renders its own lean root. */
 const isMiniWindow = isMiniWindowLabel(getCurrentWindow().label);
+/** So does the popover under the menu bar / tray icon. */
+const isTrayWindow = getCurrentWindow().label === constants.agentTray.windowLabel;
 /** So does each computer-use cursor overlay window (one per display). */
 const computerRoute = parseComputerWindowRoute(window.location.hash);
 
@@ -55,14 +58,19 @@ primeNotificationPermission();
 
 // Let the gateway know when this window is in front, so a paired phone is not
 // pushed an alert the user is already reading here. The main window speaks for
-// the app; a mini window reporting its own focus would contradict it.
-if (!isMiniWindow && !computerRoute) {
+// the app; another window reporting its own focus would contradict it.
+if (!isMiniWindow && !isTrayWindow && !computerRoute) {
   startGatewayPresenceReporting();
 }
 
-function Root() {
-  if (computerRoute?.kind === "overlay") return <CursorOverlay origin={computerRoute.origin} />;
+/** The root of a window other than a computer-use overlay. */
+function WindowRoot() {
+  if (isTrayWindow) return <TrayApp />;
   return isMiniWindow ? <MiniApp /> : <App />;
+}
+
+function Root() {
+  return computerRoute ? <CursorOverlay origin={computerRoute.origin} /> : <WindowRoot />;
 }
 
 createRoot(document.getElementById("root")!).render(

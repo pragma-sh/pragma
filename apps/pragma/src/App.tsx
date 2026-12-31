@@ -9,6 +9,7 @@ import { ScriptMigrationDialog } from "@/components/dialogs/ScriptMigrationDialo
 import { SessionRestoreDialog } from "@/components/dialogs/SessionRestoreDialog";
 import { AgentPluginInstallPrompt } from "@/components/plugins/AgentPluginInstallPrompt";
 import { StorageReminderWatcher } from "@/components/settings/storage/StorageReminderWatcher";
+import { AgentTrayPublisher } from "@/components/tray/AgentTrayPublisher";
 import { WorkspaceShell } from "@/components/workspace/WorkspaceShell";
 import { PluginProvider } from "@/plugins/PluginProvider";
 import { AiProvider } from "@/state/ai-context";
@@ -46,6 +47,7 @@ function App() {
                               <UpdatesProvider>
                                 <WorkspaceShell />
                                 <CiWatchMonitor />
+                                <AgentTrayPublisher />
                                 <OnboardingModal />
                                 <WorkspaceTour />
                                 <AgentPluginInstallPrompt />
