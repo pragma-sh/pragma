@@ -61,3 +61,6 @@ The computer-use/live-board post shares real dev-app captures with the homepage:
 These were captured through Codex computer use and cropped to keep the relevant controls
 readable. The full-window computer-use still is retained for the article cover. No agent
 was launched to create the board's sample drafts.
+
+`public/blog/pragma-1-11.png` is an illustration, not a capture: the app's real
+`AgentTrayList` rendered with sample agents over a drawn desktop. Its post says so.
