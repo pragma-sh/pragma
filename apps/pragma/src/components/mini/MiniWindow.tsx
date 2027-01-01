@@ -6,11 +6,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Plus } from "lucide-react";
 
 import { AgentLauncher } from "@/components/agents/AgentsMenu";
-import {
-  type MiniDestination,
-  MiniLocationMenu,
-  type MiniProjectCatalog,
-} from "@/components/mini/MiniLocationMenu";
+import { type MiniDestination, MiniLocationMenu } from "@/components/mini/MiniLocationMenu";
 import {
   createMiniTab,
   initialMiniTabsState,
@@ -26,6 +22,7 @@ import { TerminalView } from "@/components/terminal/TerminalView";
 import { IconButton } from "@/components/ui/icon-button";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useShortcuts } from "@/hooks/use-shortcuts";
+import type { ProjectCatalog } from "@/lib/project-catalog";
 import { startAgentInTab } from "@/lib/agent-launch";
 import { isMacPlatform } from "@/lib/platform";
 import { type AgentConfig, onMenuAction, ptyKill } from "@/lib/tauri";
@@ -58,7 +55,7 @@ export function MiniWindow({
   onActiveProjectChange,
   onCatalogStale,
 }: {
-  catalog: MiniProjectCatalog;
+  catalog: ProjectCatalog;
   onActiveProjectChange: (projectId: string | null) => void;
   /** Asks for a fresh project list (a tab's context menu just opened). */
   onCatalogStale: () => void;
@@ -240,7 +237,7 @@ function MiniTitleBar({
 }: {
   tabs: MiniTab[];
   activeTabId: string | null;
-  catalog: MiniProjectCatalog;
+  catalog: ProjectCatalog;
   homeDir: string | null;
   dispatch: (action: Parameters<typeof miniTabsReducer>[1]) => void;
   onClose: (tabId: string) => void;

@@ -28,6 +28,7 @@ target, return an `Err` that says so. Do not no-op.
 | `install`     | `hdiutil`/`ditto` swap; `pkexec` pkg                                          | NSIS `-setup.exe /S` via PowerShell helper                 |
 | `power`       | `caffeinate` / `systemd-inhibit`                                              | PowerShell `SetThreadExecutionState`                       |
 | `disk`        | `st_blocks * 512`; `(dev, ino)` dedup                                         | apparent `len()`; no link identity (stable `std` has none) |
+| `tray`        | macOS: always available; Linux: an AppIndicator library in the linker cache   | always available                                           |
 | `dock`        | macOS: `applicationDockMenu:` on tao's delegate; Linux: `.desktop` `Actions=` | jump-list tasks (`ICustomDestinationList`)                 |
 | `descriptors` | count of `/dev/fd` entries (diagnostics for `EMFILE`)                         | `None`: no descriptor table or limit to report             |
 | `signals`     | `signal-hook` flag + self-pipe wake-up for `SIGTERM`/`SIGINT`/`SIGHUP`        | `ctrlc` (Ctrl-C/Ctrl-Break, reported as `Interrupt`)       |

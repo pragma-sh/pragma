@@ -120,7 +120,7 @@ const ITEMS: readonly BentoItem[] = [
     icon: Bell,
     title: "Agent alerts",
     description:
-      "A chime, a system notification, and a status dot the moment an agent finishes or needs a decision — with your own sound clips per project.",
+      "A chime, a system notification, and a status dot the moment an agent finishes or needs a decision. The menu bar lists every agent, the ones waiting for you first.",
     span: "sm:col-span-6 lg:col-span-6",
   },
   {

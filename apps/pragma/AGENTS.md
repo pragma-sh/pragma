@@ -29,6 +29,7 @@ apps/pragma/
 │   ├── generated/               # Git-ignored codegen output (emoji-catalog.ts; `bun run generate`)
 │   ├── hooks/                   # use-shortcuts (keybindings), use-escape-to-close
 │   ├── components/mini/         # Pragma Mini window root (MiniApp), tab model, project/worktree menu
+│   ├── components/tray/         # Tray popover root (TrayApp) and its agent list
 │   ├── components/kanban/       # Project agent board (ProjectKanbanWorkspace, cards, draft/completion modals)
     │   ├── state/
     │   │   ├── updates-context.tsx     # Polls GET /api/updates, Install Update, restart confirm
@@ -56,6 +57,7 @@ apps/pragma/
     ├── src/kanban.rs            # Tauri commands for the agent board (CRUD + move)
     ├── src/agent_sessions.rs    # Host-routed launch preparation + interrupted-session restore
     ├── src/mini_window.rs       # Pragma Mini windows: create, route menu actions, `--mini` argv, dock menu
+    ├── src/agent_tray.rs        # Menu bar / tray icon + dock badge; `agent_tray/{panel,menu}.rs` present it
     ├── linux/pragma.desktop     # Bundler .desktop template (default + "New Pragma Mini Window" action)
     ├── src/updates.rs           # Desktop auto-update check/download/apply (reload overlay vs OS installer)
     ├── src/pty.rs               # Thin pragma-client adapter + PTY channel forwarding
@@ -487,6 +489,32 @@ too. Between actions, a row says **Ready for PR** while an AI-drafted PR waits t
 opened: the PR form is persisted per worktree by `state/pull-request-draft-store.ts`, whose
 `drafted` mark is set only by an AI draft (Commit & PR or Shift+Tab), survives edits, and
 clears when the PR opens or the form is emptied. Write PR form state through that store.
+
+**The menu bar / tray icon and the dock badge show what the main window publishes.**
+`hooks/use-agent-tray.ts` (mounted once through `AgentTrayPublisher` in `App.tsx`) resolves
+the status snapshot to an `AgentTraySnapshot` (`lib/agent-tray.ts`) and sends it through
+`setAgentTray`; `src-tauri/src/agent_tray.rs` holds no agent logic of its own. Rules:
+
+- **Two presentations, chosen with `cfg!`, not `#[cfg]`,** so both compile and test
+  everywhere: a popover window on macOS/Windows (`agent_tray/panel.rs`), and a native menu on
+  Linux (`agent_tray/menu.rs`), where AppIndicator reports neither clicks nor a position.
+- **The popover reuses the sidebar's rows** (`WorktreeRowFrame`, `AgentLineButton`,
+  `AgentStatusLine`, `describeAgentActivity`). Change those, not a copy in `components/tray`.
+- **The badge counts `attention` only**, and holds until the agent moves on, like the red
+  dot. `done` agents are listed under "Waiting for review" but not counted.
+- **The popover is hidden, not closed**, so `on_window_destroyed` destroys it with the last
+  real window. Otherwise closing Pragma's window would leave the app running.
+- **It shows itself only after the page reports a height** (`set_agent_tray_height`). The page
+  measures in a layout effect because `ResizeObserver` does not fire in a hidden window.
+- **Its window label must stay in `capabilities/default.json`** (a Rust test checks it).
+- On Linux, creating a tray without an AppIndicator library **aborts the app**; `install`
+  asks `pragma_platform::tray::supported()` first. The packages depend on the library
+  because the build image has `libayatana-appindicator3-dev`; with the non-Ayatana package
+  Tauri would name a dependency current Debian no longer ships.
+- jev cannot click a menu bar icon. `POST /menu` with id `agent-tray.click` on the dev bridge
+  toggles the popover at the icon's real position; `/eval` with `window: "agent-tray"` reads it.
+- The macOS icon is a template image rendered from `@pragma-sh/brand` by
+  `bun run --filter pragma tray-icon`.
 
 **Alerts (chime + system notification) are gated by a latch separate from the dot
 store.** `lib/agent-alert.ts` keeps an `alertedStatusByKey` latch keyed by

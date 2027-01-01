@@ -22,6 +22,10 @@ use tauri::{Manager, WebviewWindow};
 #[cfg(target_os = "macos")]
 use pragma_constants::CONSTANTS;
 
+/// Corner radius of the tray popover; matches `rounded-lg` on its page root.
+#[cfg(target_os = "macos")]
+const POPOVER_RADIUS: f64 = 10.0;
+
 /// Applies native window chrome to `window`. Failures are logged, never fatal:
 /// a missing visual effect just falls back to the opaque charcoal surface.
 pub fn apply(window: &WebviewWindow) {
@@ -50,6 +54,30 @@ pub fn apply_titled(window: &WebviewWindow, title: &str) {
     }
     #[cfg(not(target_os = "macos"))]
     apply_title(window, title);
+}
+
+/// Gives the borderless agent tray popover the rounded, blurred surface of a
+/// native menu on macOS. Windows rounds and shadows the opaque window itself.
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+pub fn apply_popover(window: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};
+
+        let chrome_window = window.clone();
+        if let Err(error) = window.run_on_main_thread(move || {
+            if let Err(error) = apply_vibrancy(
+                &chrome_window,
+                NSVisualEffectMaterial::Popover,
+                Some(NSVisualEffectState::Active),
+                Some(POPOVER_RADIUS),
+            ) {
+                log::warn!("failed to apply macOS popover vibrancy: {error}");
+            }
+        }) {
+            log::warn!("failed to schedule macOS popover chrome: {error}");
+        }
+    }
 }
 
 /// The running product's name ("Pragma" / "Pragma Dev").

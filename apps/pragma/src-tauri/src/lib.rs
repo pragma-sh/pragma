@@ -7,6 +7,7 @@ mod agent_events;
 mod agent_notifications;
 mod agent_sessions;
 mod agent_sounds;
+mod agent_tray;
 mod ai;
 mod automations;
 mod browser;
@@ -149,6 +150,9 @@ pub(crate) fn dev_trigger_menu(app: &tauri::AppHandle, id: &str) -> bool {
     if id == MENU_NEW_MINI_WINDOW {
         mini_window::open_in_background(app);
         return true;
+    }
+    if id == agent_tray::DEV_CLICK_ID {
+        return agent_tray::dev_click(app);
     }
     let known = id == MENU_START_TOUR || MENU_ACCELERATORS.iter().any(|(item, _)| *item == id);
     known && emit_menu_action(app, id)
@@ -1361,6 +1365,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     }
     updates::load_ui_overlay(app.handle());
     install_menu(app.handle())?;
+    agent_tray::install(app.handle());
     install_deep_links(app);
     // A cold start from the Windows jump list or the Linux desktop action.
     if mini_window::wants_mini(std::env::args()) {
@@ -1682,6 +1687,11 @@ pub fn run() {
             system1::system1_check,
             system1::system1_auto_select,
             system1::system1_agent_progress,
+            agent_tray::set_agent_tray,
+            agent_tray::agent_tray_snapshot,
+            agent_tray::open_agent_tray_target,
+            agent_tray::set_agent_tray_height,
+            agent_tray::hide_agent_tray,
             system1::read_automode,
             system1::write_automode,
             automations::register_automation_roots,
@@ -1728,8 +1738,18 @@ pub fn run() {
                     label,
                     event: tauri::WindowEvent::Destroyed,
                     ..
-                } if mini_window::is_mini_label(&label) => {
-                    mini_window::end_window_sessions(app_handle, &label);
+                } => {
+                    if mini_window::is_mini_label(&label) {
+                        mini_window::end_window_sessions(app_handle, &label);
+                    }
+                    agent_tray::on_window_destroyed(app_handle, &label);
+                }
+                tauri::RunEvent::WindowEvent {
+                    label,
+                    event: tauri::WindowEvent::Focused(false),
+                    ..
+                } if label == CONSTANTS.agent_tray.window_label.as_str() => {
+                    agent_tray::on_focus_lost(app_handle);
                 }
                 tauri::RunEvent::Exit => mini_window::end_all_sessions(app_handle),
                 _ => {}

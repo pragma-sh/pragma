@@ -330,6 +330,29 @@
     "minWidth": 420,
     "minHeight": 260
   },
+  "agentTray": {
+    "windowLabel": "agent-tray",
+    "snapshotEvent": "pragma:agent-tray",
+    "openEvent": "pragma:agent-tray-open",
+    "width": 320,
+    "maxHeight": 480,
+    "sections": [
+      {
+        "status": "attention",
+        "title": "Needs attention"
+      },
+      {
+        "status": "done",
+        "title": "Waiting for review"
+      },
+      {
+        "status": "running",
+        "title": "Running"
+      }
+    ],
+    "emptyText": "No agents running",
+    "openAppTitle": "Open Pragma"
+  },
   "editorLaunchers": {
     "defaultEditorId": "system",
     "options": [

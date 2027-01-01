@@ -61,6 +61,28 @@ Notification text follows templates — "`{agent}` finished", "`{agent}` needs a
 "`{agent}` is waiting for an answer", "`{agent}` wants to run a command" — and macOS
 notifications deep-link to the exact worktree and tab.
 
+## Menu bar and dock
+
+Pragma keeps an icon in the macOS menu bar, the Windows system tray, or the Linux panel.
+Click it to list every agent across your projects, whichever window is in front:
+
+1. **Needs attention** — an agent asked a question or wants a command approved.
+2. **Waiting for review** — an agent finished and you have not opened its tab yet.
+3. **Running** — agents working right now.
+
+On macOS and Windows the list shows the same rows as the sidebar, with each agent's icon,
+status dot, activity, and progress bar. Linux panels only accept plain menus, so each agent
+is one line of text there. Choosing an agent brings Pragma forward on its tab.
+
+On macOS the Dock icon carries a badge with the number of agents that need attention, and
+the same number sits beside the menu bar icon. It drops as soon as you answer.
+
+<Callout>
+  On Linux the icon needs an AppIndicator library, which the `.deb` and `.rpm` packages install.
+  Stock GNOME also needs the [AppIndicator
+  extension](https://extensions.gnome.org/extension/615/appindicator-support/) to show it.
+</Callout>
+
 ## Terminal appearance
 
 The terminal uses JetBrainsMonoNL Nerd Font at 14px with a 5000-line scrollback limit.

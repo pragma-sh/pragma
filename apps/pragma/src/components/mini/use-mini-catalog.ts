@@ -2,29 +2,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { homeDir } from "@tauri-apps/api/path";
 
-import type { MiniProjectCatalog } from "@/components/mini/MiniLocationMenu";
-import { listProjects, listWorktrees, onWorktreeChanged } from "@/lib/tauri";
+import { loadProjectCatalog, type ProjectCatalog } from "@/lib/project-catalog";
+import { onWorktreeChanged } from "@/lib/tauri";
 
-const EMPTY_CATALOG: MiniProjectCatalog = { projects: [], worktrees: {} };
-
-async function loadCatalog(): Promise<MiniProjectCatalog> {
-  const projects = await listProjects();
-  const lists = await Promise.all(
-    projects.map((project) =>
-      // An unreachable remote host lists no worktrees rather than hiding every project.
-      listWorktrees(project.id).catch(() => []),
-    ),
-  );
-  const worktrees: MiniProjectCatalog["worktrees"] = {};
-  projects.forEach((project, index) => {
-    worktrees[project.id] = (lists[index] ?? []).filter((worktree) => !worktree.hidden);
-  });
-  return { projects, worktrees };
-}
+const EMPTY_CATALOG: ProjectCatalog = { projects: [], worktrees: {} };
 
 /** The catalog plus a way to refresh it on demand. */
 export interface MiniCatalogState {
-  catalog: MiniProjectCatalog;
+  catalog: ProjectCatalog;
   reload: () => void;
 }
 
@@ -40,7 +25,7 @@ export function useMiniCatalog(): MiniCatalogState {
   const reload = useCallback(() => {
     const run = async () => {
       try {
-        const next = await loadCatalog();
+        const next = await loadProjectCatalog();
         if (mounted.current) setCatalog(next);
       } catch (cause) {
         console.warn("mini window: failed to list projects", cause);

@@ -1,11 +1,11 @@
 import { useMemo } from "react";
 import { Icon } from "@iconify/react";
 import type { CiWatch } from "@pragma-sh/constants";
-import { Bot, GitPullRequestCreate, XCircle } from "lucide-react";
+import { GitPullRequestCreate, XCircle } from "lucide-react";
 
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { AgentIcon } from "@/components/agents/AgentIcon";
 import { ChecksStateIcon } from "@/components/github/ChecksStateIcon";
+import { AgentLineButton } from "@/components/sidebar/AgentLineButton";
 import { AgentProgressLine } from "@/components/sidebar/AgentProgressLine";
 import { WorktreeActivityLine } from "@/components/sidebar/WorktreeActivityLine";
 import { useAgentsList } from "@/hooks/use-agents-list";
@@ -149,24 +149,16 @@ function WorktreeAgentLine({ worktreeId, agent }: { worktreeId: string; agent: W
   const config = findReportingAgent(agents, agent.agent);
   const name = reportingAgentName(agents, agent.agent);
   const projectId = workspace.selectedProjectId;
-  // The hover fill is a shade off the row's own background (selected or
-  // hovered), so the agent under the pointer reads as its own target in the card.
   return (
-    <button
-      aria-label={`Open ${name}`}
-      className="-mx-1 flex min-w-0 items-center gap-1.5 rounded-md px-1 py-0.5 text-left hover:bg-sidebar-foreground/10 hover:text-sidebar-foreground"
-      type="button"
+    <AgentLineButton
+      icon={config}
+      name={name}
       onClick={() => {
         if (!projectId) return;
         kanban.exitBoard();
         void workspace.activateTabLocation(projectId, worktreeId, agent.tabId);
       }}
     >
-      {config ? (
-        <AgentIcon agent={config} className="size-3 shrink-0" />
-      ) : (
-        <Bot className="size-3 shrink-0 text-skill" />
-      )}
       <AgentProgressLine
         agent={agent.agent}
         className="min-w-0 flex-1"
@@ -174,7 +166,7 @@ function WorktreeAgentLine({ worktreeId, agent }: { worktreeId: string; agent: W
         tabId={agent.tabId}
         worktreeId={worktreeId}
       />
-    </button>
+    </AgentLineButton>
   );
 }
 

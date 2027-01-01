@@ -8,6 +8,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "generate": "bun scripts/generate-emoji-catalog.ts",
+    "tray-icon": "bun scripts/generate-tray-icon.ts",
     "preview": "vite preview",
     "predev": "bun run generate && bun run --filter @pragma-sh/constants generate && bun run --filter @pragma-sh/scratchpad build && bun run --filter @pragma-sh/scratchpad-viewer build",
     "prebuild": "bun run generate && bun run --filter @pragma-sh/constants generate && bun run --filter @pragma-sh/sdk build && bun run --filter @pragma-sh/plugin build && bun run --filter @pragma-sh/scratchpad build && bun run --filter @pragma-sh/scratchpad-viewer build",
@@ -113,6 +114,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@pragma-sh/brand": "workspace:*",
     "@tailwindcss/typography": "^0.5.20",
     "@tauri-apps/cli": "^2.12.4",
     "@testing-library/dom": "^10.4.2",
@@ -128,6 +130,7 @@
     "emojibase-data": "^17.0.0",
     "esbuild": "^0.25.12",
     "jsdom": "^29.1.1",
+    "sharp": "^0.35.5",
     "typescript": "^6.0.3",
     "vite": "^8.3.6",
     "vitest": "^4.1.12"

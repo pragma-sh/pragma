@@ -300,7 +300,13 @@ function CommandList({
 }) {
   const saved = (commands ?? []).join("\n");
   const [draft, setDraft] = useState(saved);
-  useEffect(() => setDraft(saved), [saved]);
+  // Synced during render, not in an effect: an effect also runs after mount,
+  // where it would wipe an edit made before it got to run.
+  const [syncedFrom, setSyncedFrom] = useState(saved);
+  if (syncedFrom !== saved) {
+    setSyncedFrom(saved);
+    setDraft(saved);
+  }
 
   return (
     <label className="block text-sm" htmlFor={id}>

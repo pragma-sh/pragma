@@ -192,6 +192,10 @@ than no guide.
   a home-directory tab uses the `homeWorktreeId` sentinel (routed to the local host),
   and re-homing a tab into a worktree restarts its shell there under a fresh
   `mini-` session id, which the main window ignores for agent status.
+- **The menu bar / tray icon** listing running agents, and the macOS dock badge counting the
+  ones that need attention, are `apps/pragma/src-tauri/src/agent_tray.rs` over a snapshot the
+  main window publishes (`apps/pragma/src/hooks/use-agent-tray.ts`). The popover is the same
+  frontend bundle rendering `apps/pragma/src/components/tray`.
 - First-run onboarding is **one** flow (`apps/pragma/src/components/onboarding`), not a
   stack of setup modals: a progress-bar dialog whose every step is skippable, followed by
   a `data-tour`-anchored guided tour. Adding first-run behaviour means adding a step there.
@@ -843,24 +847,25 @@ becomes a real support burden, the place to fix it is a probe in `pragma-platfor
 **Never add a `#[cfg(unix)]` block with a silently-empty `#[cfg(not(unix))]` twin.** That
 pattern is how a security guarantee quietly disappears — it is exactly what let the
 GitHub token be written world-readable on Windows. Platform differences belong in
-`crates/pragma-platform`, which owns thirteen seams and has a real implementation for each
+`crates/pragma-platform`, which owns fourteen seams and has a real implementation for each
 on every target:
 
-| Seam          | What it owns                                                                       |
-| ------------- | ---------------------------------------------------------------------------------- |
-| `ipc`         | The local socket: `AF_UNIX` everywhere, `uds_windows` on Windows                   |
-| `path`        | Canonical paths external programs accept (no Windows `\\?\` verbatim prefix)       |
-| `perms`       | Owner-only files/dirs: `0600`/`0700` on Unix, an `icacls` ACL on Windows           |
-| `process`     | Kill, kill-tree, liveness, the process table, and windowless child spawning        |
-| `shell`       | Which shell a PTY launches, and its interactive arguments                          |
-| `wsl`         | Enumerating installed WSL distributions (empty, never an error, off Windows)       |
-| `power`       | Holding the system awake (a helper child that dies with its owner)                 |
-| `install`     | Replacing the installed app with a verified update and relaunching it              |
-| `disk`        | Bytes a file occupies on disk and hard-link identity (storage accounting)          |
-| `dock`        | The dock / taskbar icon menu: macOS dock menu, Windows jump list, Linux `.desktop` |
-| `descriptors` | Open-descriptor count for `EMFILE` diagnostics (`None` on Windows)                 |
-| `signals`     | Logging a `SIGTERM`/`SIGINT`/`SIGHUP` (Windows: Ctrl-C) before exiting             |
-| `listeners`   | TCP ports a given set of processes listens on (never a machine-wide scan on macOS) |
+| Seam          | What it owns                                                                        |
+| ------------- | ----------------------------------------------------------------------------------- |
+| `ipc`         | The local socket: `AF_UNIX` everywhere, `uds_windows` on Windows                    |
+| `path`        | Canonical paths external programs accept (no Windows `\\?\` verbatim prefix)        |
+| `perms`       | Owner-only files/dirs: `0600`/`0700` on Unix, an `icacls` ACL on Windows            |
+| `process`     | Kill, kill-tree, liveness, the process table, and windowless child spawning         |
+| `shell`       | Which shell a PTY launches, and its interactive arguments                           |
+| `wsl`         | Enumerating installed WSL distributions (empty, never an error, off Windows)        |
+| `power`       | Holding the system awake (a helper child that dies with its owner)                  |
+| `install`     | Replacing the installed app with a verified update and relaunching it               |
+| `disk`        | Bytes a file occupies on disk and hard-link identity (storage accounting)           |
+| `dock`        | The dock / taskbar icon menu: macOS dock menu, Windows jump list, Linux `.desktop`  |
+| `descriptors` | Open-descriptor count for `EMFILE` diagnostics (`None` on Windows)                  |
+| `signals`     | Logging a `SIGTERM`/`SIGINT`/`SIGHUP` (Windows: Ctrl-C) before exiting              |
+| `tray`        | Whether a menu bar / tray icon can be created (Linux needs an AppIndicator library) |
+| `listeners`   | TCP ports a given set of processes listens on (never a machine-wide scan on macOS)  |
 
 **`unsafe` is denied workspace-wide, with exactly two documented exceptions:** the `dock`
 seam, which has no safe binding (an Objective-C method added to tao's app delegate on

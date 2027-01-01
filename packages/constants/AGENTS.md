@@ -80,6 +80,9 @@ Two things that break the tarball if changed carelessly:
   and `skill.id` / `skill.targets[]` (`id`, home-relative `directory`, button `label`) for
   the global skill directories the skills step installs into. Rust resolves `directory`
   against the home directory; the frontend only ever sends `id` over IPC.
+- `agentTray.*` — the menu bar / tray icon: popover window label and size, its two Tauri
+  events, and `sections` (status + title, top to bottom), which both the popover and the
+  Linux native menu render. `AgentTraySnapshot` is what the main window publishes.
 - `storage.*` — Settings → Storage: large-file threshold/limit, the smallest ignored
   folder offered for deletion, the host scan entry cap, page scan concurrency,
   `protectedFolders` the host never deletes, and reminder interval default/presets.

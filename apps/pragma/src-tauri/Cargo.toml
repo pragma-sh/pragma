@@ -52,6 +52,7 @@ tauri = { version = "2.12.5", features = [
   "devtools",
   "macos-private-api",
   "protocol-asset",
+  "tray-icon",
 ] }
 tauri-plugin-decorum = "1.1.1"
 tauri-plugin-deep-link = "2"
