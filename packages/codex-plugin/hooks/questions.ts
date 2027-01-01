@@ -1,6 +1,7 @@
 import { object, parseJson, records } from "./transcript";
 
 function option(value: unknown) {
+  if (typeof value === "string") return [{ label: value }];
   const entry = object(value);
   if (typeof entry.label !== "string") return [];
   return [
@@ -13,9 +14,10 @@ function option(value: unknown) {
 
 function question(value: unknown) {
   const entry = object(value);
-  if (typeof entry.question !== "string" || !entry.question.trim()) return [];
+  const text = entry.question ?? entry.title;
+  if (typeof text !== "string" || !text.trim()) return [];
   const options = Array.isArray(entry.options) ? entry.options.flatMap(option) : [];
-  return [{ question: entry.question, options }];
+  return [{ question: text, options }];
 }
 
 function request(payload: Record<string, unknown>) {
@@ -23,14 +25,14 @@ function request(payload: Record<string, unknown>) {
   const questions = parseQuestions(payload.arguments);
   if (!isValidRequest(callId, questions)) return undefined;
   return {
-    state: "pending",
     requestId: callId,
-    ...(questions.length === 1 ? questions[0] : { questions }),
+    asynchronous: payload.name === "request_user_input_async",
+    questions,
   };
 }
 
 function isValidRequest(callId: unknown, questions: unknown[]): callId is string {
-  return typeof callId === "string" && questions.length > 0;
+  return typeof callId === "string" && !/[\r\n]/.test(callId) && questions.length > 0;
 }
 
 function parseQuestions(value: unknown) {
@@ -110,10 +112,29 @@ function scanCode(state: ScanState, char: string): boolean {
 
 type PendingUpdate = (pending: Pending, payload: Record<string, unknown>) => void;
 
-const resolveOutput: PendingUpdate = (pending, payload) => resolvePending(pending, payload.call_id);
+const resolveOutput: PendingUpdate = (pending, payload) => {
+  const id = payload.call_id;
+  if (typeof id !== "string") return;
+  // Codex acknowledges an async request immediately, before the user answers.
+  const output = payload.output;
+  if (
+    pending.get(id)?.asynchronous &&
+    object(typeof output === "string" ? parseJson(output) : output).accepted === true
+  )
+    return;
+  pending.delete(id);
+};
+
+const resolveUserReply: PendingUpdate = (pending, payload) => {
+  if (payload.role !== "user") return;
+  for (const [id, entry] of pending) {
+    if (entry.asynchronous) pending.delete(id);
+  }
+};
 
 /** How each rollout `response_item` type changes the set of open questions. */
 const PENDING_UPDATES = new Map<unknown, PendingUpdate>([
+  ["message", resolveUserReply],
   ["function_call_output", resolveOutput],
   ["custom_tool_call_output", resolveOutput],
   ["function_call", addFunctionCall],
@@ -125,7 +146,8 @@ function updatePending(pending: Pending, payload: Record<string, unknown>) {
 }
 
 function addFunctionCall(pending: Pending, payload: Record<string, unknown>) {
-  if (payload.name === "request_user_input") addPending(pending, payload);
+  if (payload.name === "request_user_input" || payload.name === "request_user_input_async")
+    addPending(pending, payload);
 }
 
 function addCodeModeCall(pending: Pending, payload: Record<string, unknown>) {
@@ -133,21 +155,21 @@ function addCodeModeCall(pending: Pending, payload: Record<string, unknown>) {
   if (args !== undefined) addPending(pending, { ...payload, arguments: args });
 }
 
-function resolvePending(pending: Pending, callId: unknown) {
-  if (typeof callId === "string") pending.delete(callId);
-}
-
 function addPending(pending: Pending, payload: Record<string, unknown>) {
   const entry = request(payload);
   if (entry) pending.set(entry.requestId, entry);
 }
 
-/** Find the most recent unanswered native question in this turn's rollout. */
-export async function questionSnapshot(path: string, offset: number) {
+/** Read terminal events and the latest unanswered question in the same rollout pass. */
+export async function turnSnapshot(path: string, offset: number, turnId: string) {
   const pending: Pending = new Map();
   for await (const item of records(path, offset)) {
-    if (item.type !== "response_item") continue;
-    updatePending(pending, object(item.payload));
+    const payload = object(item.payload);
+    if (item.type === "response_item") updatePending(pending, payload);
+    if (item.type !== "event_msg") continue;
+    if (payload.turn_id && payload.turn_id !== turnId) continue;
+    if (payload.type === "turn_aborted") return "aborted";
+    if (payload.type === "task_complete" && payload.turn_id === turnId) return "completed";
   }
-  return [...pending.values()].at(-1) ?? { state: "none" };
+  return [...pending.values()].at(-1) ?? "none";
 }

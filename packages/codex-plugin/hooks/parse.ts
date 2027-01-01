@@ -1,6 +1,6 @@
 import { readFileSync, writeFileSync } from "node:fs";
 
-import { questionSnapshot } from "./questions";
+import { turnSnapshot } from "./questions";
 import { approvalReviewer, object, parseJson, records } from "./transcript";
 
 const [operation, ...args] = process.argv.slice(2);
@@ -13,8 +13,7 @@ const input = () => object(parseJson(readFileSync(0, "utf8")));
 function field() {
   let value: unknown = input();
   for (const key of arg(0).split(".")) value = object(value)[key];
-  if (operation === "json-value") print(value);
-  else if (typeof value === "string") process.stdout.write(value);
+  if (typeof value === "string") process.stdout.write(value);
 }
 
 function contentMessage() {
@@ -100,13 +99,29 @@ async function syncMessages() {
   writeFileSync(arg(2), String(index));
 }
 
+// One parser process per snapshot. Only the last field can span lines, and
+// report.sh reads it verbatim. Keep the first question for older CLI versions.
+async function printSnapshot() {
+  const snapshot = await turnSnapshot(arg(0), Number(arg(1)), arg(2));
+  if (typeof snapshot === "string") {
+    console.log(snapshot);
+    return;
+  }
+  const { requestId, questions } = snapshot;
+  const first = questions[0];
+  if (!first) return;
+  console.log(requestId);
+  console.log(JSON.stringify(questions.length > 1 ? questions : null));
+  console.log(JSON.stringify(first.options));
+  console.log(first.question);
+}
+
 const operations: Record<string, () => unknown> = {
   "json-field": field,
-  "json-value": field,
   "content-message": contentMessage,
   "extract-command": extractCommand,
   "sync-messages": syncMessages,
-  "question-snapshot": async () => print(await questionSnapshot(arg(0), Number(arg(1)))),
+  "turn-snapshot": printSnapshot,
   "approval-reviewer": async () => {
     const reviewer = await approvalReviewer(arg(0), arg(1));
     if (typeof reviewer === "string") process.stdout.write(reviewer);

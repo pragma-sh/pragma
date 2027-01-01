@@ -28,6 +28,11 @@ System Settings pane so you can enable **Pragma Computer Use** there. Choose whe
 to allow the agent there; enabling macOS access alone does not approve its request.
 You can also **Deny** while setup is open. Requests still expire if left unanswered.
 
+Each approval prompt plays your [agent alert sound](/docs/user-guide/theming#agent-alert-sounds).
+When Pragma is in the background and notifications are enabled, you also get a
+system notification. Open Pragma to review the request. Clicking the notification
+doesn’t grant access.
+
 The CLI equivalent is `pragma-cli computer permissions --request`. Without
 `--request`, it only checks status. After enabling access, return to Pragma or run
 `pragma-cli computer permissions` again. Pragma refreshes an idle helper that previously

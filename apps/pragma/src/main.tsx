@@ -5,6 +5,7 @@ import { constants } from "@pragma-sh/constants";
 import { Toaster } from "@/components/ui/sonner";
 import { primeNotificationPermission } from "@/lib/agent-alert";
 import { startGatewayPresenceReporting } from "@/lib/gateway-presence";
+import { startWindowFocusTracking } from "@/lib/window-focus";
 import { isMacPlatform } from "@/lib/platform";
 import "@/plugins/bootstrap-bridge";
 import "@/lib/brand-icons";
@@ -56,6 +57,7 @@ primeNotificationPermission();
 // Let the gateway know when this window is in front, so a paired phone is not
 // pushed an alert the user is already reading here. The main window speaks for
 // the app; a mini window reporting its own focus would contradict it.
+if (isMiniWindow) startWindowFocusTracking();
 if (!isMiniWindow && !computerRoute) {
   startGatewayPresenceReporting();
 }

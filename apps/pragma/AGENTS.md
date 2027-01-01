@@ -490,13 +490,13 @@ clears when the PR opens or the form is emptied. Write PR form state through tha
 
 **Alerts (chime + system notification) are gated by a latch separate from the dot
 store.** `lib/agent-alert.ts` keeps an `alertedStatusByKey` latch keyed by
-worktree+tab+agent: a `done`/`attention` alerts at most once
-(`shouldAlertForStatus` + `latchAlertedStatus`), released only when the agent genuinely
-moves on (a `running` or `cleared` report, `releaseAlertLatch`), and dropped on tab
-close (`releaseAlertLatchForTab`). A snapshot replay restores the dots without
-re-notifying. **Viewing a tab latches every `done`/`attention` status it currently
-shows as seen** — the `visibleTabIds` effect reads `agentStatusesForTab` and latches
-them before `clearDoneStatusForTab` when a tab comes on screen.
+worktree+tab+agent. Store the latest status, attention kind and request id on arrival,
+including when already viewed. A new question or command can arrive without an
+intervening running report. Release on running, cleared or tab close. A replay of the
+same report restores the dot silently. Only tabs in a focused, visible window count
+as seen, including split panes and Mini. `lib/window-focus.ts` supplies this state to
+the UI and gateway presence. Returning to a tab clears green dots and active toasts
+without overwriting the latched request id.
 
 **Alert wording is templated in `@pragma-sh/constants`, not written inline.**
 `lib/agent-notification-text.ts` renders `agentStatus.notificationText` into a title
@@ -2167,6 +2167,10 @@ The computer PiP stays compact; its **Focus app** arrow calls the desktop-only `
 Native focus regression (interactive macOS desktop): `PRAGMA_NATIVE_FOCUS_TEST=1 cargo test -p pragma --test macos_background_webview`. It creates a temporary main window, restores the original foreground app, then creates and shows click-through overlays. It runs on the OS main thread and starts no Pragma server. A normal startup window matters: otherwise AppKit can defer launch activation until the first overlay is displayed, testing startup rather than a running desktop. Without the opt-in variable it skips, so ordinary CI does not depend on WindowServer access.
 
 Computer pause/takeover freezes cursor updates and displays **Task paused**. A session with `pauseReason: stopped` has released its leases and cancelled its task but stays in the PiP with **Restart**, so fresh CLI calls cannot bypass user control. Resume/Restart unlocks the host session; the caller resumes a paused durable task or starts a new cancelled one.
+
+The main window's `ComputerUseController` chimes once for each displayed approval
+and sends a background notification through `lib/agent-alert.ts`. Keep sensitive
+control details in the dialog. A notification click can navigate but never approve.
 
 Computer approvals check OS grants first. `use-computer-permissions` polls missing
 grants and refreshes on focus; `ComputerPermissionControls` supplies the same two

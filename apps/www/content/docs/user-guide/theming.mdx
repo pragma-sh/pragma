@@ -45,8 +45,12 @@ palettes with `defineTheme` (see [Plugins → Themes](/docs/plugins/runtime)).
 
 ## Agent alert sounds
 
-When an agent reports **done** or **needs attention**, Pragma plays a chime and posts a
-system notification. Per scope (Settings → **Agent Status**, global and project):
+When an agent finishes or needs your attention in another tab, Pragma plays a
+chime and shows an in-app alert. If Pragma is in the background or minimized,
+you get a system notification even for the selected tab. This includes Codex
+questions that arrive while the agent keeps working.
+
+Choose global or project preferences under **Settings → Agent Status**.
 
 - `notificationsEnabled` — on/off.
 - `soundName` — a clip from `.pragma/assets/sounds/` in the home directory (global) or

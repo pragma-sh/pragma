@@ -14,6 +14,8 @@ import { fileURLToPath } from "node:url";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { turnSnapshot } from "../hooks/questions";
+
 const REPORT_SH = fileURLToPath(new URL("../hooks/report.sh", import.meta.url));
 const TAB_ID = "tab-test";
 
@@ -153,9 +155,53 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5000): Promise<void
   const deadline = Date.now() + timeoutMs;
   while (!predicate()) {
     if (Date.now() >= deadline) return;
+    // eslint-disable-next-line no-await-in-loop -- poll until the detached shell writes its report.
     await sleep(20);
   }
 }
+
+describe("turnSnapshot", () => {
+  const request = {
+    type: "response_item",
+    payload: {
+      type: "function_call",
+      name: "request_user_input_async",
+      call_id: "ask",
+      arguments: {
+        questions: [{ title: "Choose", options: ["A", "B"] }, { title: "Why?" }],
+      },
+    },
+  };
+
+  it("keeps both questions after acceptance and ignores another turn's completion", async () => {
+    const { path } = transcript([
+      request,
+      {
+        type: "response_item",
+        payload: { type: "function_call_output", call_id: "ask", output: { accepted: true } },
+      },
+      { type: "event_msg", payload: { type: "task_complete", turn_id: "old" } },
+    ]);
+    expect(await turnSnapshot(path, 0, "turn-1")).toMatchObject({
+      requestId: "ask",
+      questions: [
+        { question: "Choose", options: [{ label: "A" }, { label: "B" }] },
+        { question: "Why?", options: [] },
+      ],
+    });
+  });
+
+  it("drops a question that Codex rejected before showing it", async () => {
+    const { path } = transcript([
+      request,
+      {
+        type: "response_item",
+        payload: { type: "function_call_output", call_id: "ask", output: '{"accepted":false}' },
+      },
+    ]);
+    expect(await turnSnapshot(path, 0, "turn-1")).toBe("none");
+  });
+});
 
 describe("report.sh", () => {
   it("no-ops outside Pragma", () => {
@@ -365,6 +411,48 @@ describe("report.sh", () => {
     expect(reports().at(-1)).toBe("agent report --agent codex stopped");
   });
 
+  it("waits for an in-flight watcher delivery before reporting stopped", async () => {
+    const current = transcript();
+    writeFileSync(
+      join(binDir, "pragma-cli"),
+      `#!/usr/bin/env sh
+case "$*" in
+  *codex-turn-1-assistant-000*)
+    touch "$TMPDIR/delivering"
+    sleep 0.75
+    ;;
+esac
+printf '%s\\n' "$*" >> "$PRAGMA_TEST_LOG"
+`,
+      { mode: 0o755 },
+    );
+    run("started", { stdin: current.input });
+    appendFileSync(
+      current.path,
+      JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "Done" } }) +
+        "\n",
+    );
+    const delivering = () => existsSync(join(tmpEnvDir, "delivering"));
+    await waitFor(delivering);
+    expect(delivering()).toBe(true);
+    run("stopped", { stdin: current.input });
+    expect(messages().filter((message) => message.role === "assistant")).toEqual([
+      expect.objectContaining({ id: "codex-turn-1-assistant-000", text: "Done" }),
+    ]);
+    expect(calls().at(-1)).toBe("agent report --agent codex stopped");
+  });
+
+  it("finishes a turn when a dead hook left its sync lock behind", () => {
+    const stdin = JSON.stringify({ turn_id: "orphaned" });
+    run("started", { stdin });
+    const lock = join(tmpEnvDir, `pragma-cli-codex-${TAB_ID}.sync-orphaned`);
+    mkdirSync(lock);
+    writeFileSync(join(lock, "pid"), "2147483647");
+    run("stopped", { stdin });
+    expect(reports().at(-1)).toBe("agent report --agent codex stopped");
+    expect(existsSync(lock)).toBe(false);
+  });
+
   it("does not emit stopped without a prior start", () => {
     expect(run("stopped")).toEqual([]);
   });
@@ -569,6 +657,98 @@ fi
       if (second) writeFileSync(second.decisionFile, "deny");
       await Promise.all([first.finished, second?.finished]);
     }
+  });
+
+  it("keeps an async question through acknowledgement, tools and compaction until a reply", async () => {
+    const current = transcript();
+    const session_id = "thread";
+    run("started", { stdin: JSON.stringify({ ...JSON.parse(current.input), session_id }) });
+    const append = (payload: object) =>
+      appendFileSync(current.path, JSON.stringify({ type: "response_item", payload }) + "\n");
+    const call_id = "call-async";
+    append({
+      type: "function_call",
+      name: "request_user_input_async",
+      call_id,
+      arguments: JSON.stringify({ questions: [{ title: "Which?", options: ["A", "B"] }] }),
+    });
+    append({ type: "function_call_output", call_id, output: '{"accepted":true}' });
+    await waitFor(() => reports().at(-1)?.includes(" attention ") ?? false);
+    run("cleared", { stdin: sessionStartPayload(session_id, "compact") });
+    run("running");
+    run("subagent-start", { stdin: JSON.stringify({ agent_id: "child" }) });
+    run("subagent-stop", { stdin: JSON.stringify({ agent_id: "child" }) });
+    expect(reports().at(-1)).toBe(
+      'agent report --agent codex attention --kind question --question Which? --options [{"label":"A"},{"label":"B"}] --request-id call-async',
+    );
+    append({ type: "message", role: "user", content: [{ type: "input_text", text: "A" }] });
+    await waitFor(() => reports().at(-1) === "agent report --agent codex started");
+    expect(reports().at(-1)).toBe("agent report --agent codex started");
+    expect(reports().filter((line) => line.includes(" attention "))).toHaveLength(1);
+  });
+
+  it("watches a late rollout and recovers a missed Stop only for the active turn", async () => {
+    const current = transcript();
+    rmSync(current.path);
+    run("started", { stdin: current.input });
+    run("stopped", { stdin: JSON.stringify({ turn_id: "older" }) });
+    expect(existsSync(markerPath())).toBe(true);
+    const appendEvent = (type: string, turn_id: string) =>
+      appendFileSync(
+        current.path,
+        JSON.stringify({ type: "event_msg", payload: { type, turn_id } }) + "\n",
+      );
+    appendEvent("turn_aborted", "old");
+    appendEvent("task_complete", "old");
+    appendFileSync(
+      current.path,
+      JSON.stringify({
+        type: "event_msg",
+        payload: {
+          type: "agent_message",
+          message: "Finished",
+        },
+      }) + "\n",
+    );
+    await waitFor(() => messages().some((message) => message.text === "Finished"));
+    expect(existsSync(markerPath())).toBe(true);
+    appendEvent("task_complete", "turn-1");
+    await waitFor(() => reports().at(-1)?.endsWith(" stopped") ?? false);
+    expect(reports().at(-1)).toBe("agent report --agent codex stopped");
+    expect(existsSync(markerPath())).toBe(false);
+  });
+
+  it("retries an undelivered question even when no new rollout bytes arrive", async () => {
+    const current = transcript();
+    writeFileSync(
+      join(binDir, "pragma-cli"),
+      `#!/usr/bin/env sh
+if [ "$5" = "attention" ] && [ ! -f "$TMPDIR/retried" ]; then
+  touch "$TMPDIR/retried"
+  exit 1
+fi
+printf '%s\\n' "$*" >> "$PRAGMA_TEST_LOG"
+`,
+      { mode: 0o755 },
+    );
+    run("started", { stdin: current.input });
+    appendFileSync(
+      current.path,
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          name: "request_user_input_async",
+          call_id: "retry",
+          arguments: { questions: [{ title: "Any constraints?" }] },
+        },
+      }) + "\n",
+    );
+    await waitFor(() => reports().at(-1)?.includes(" attention ") ?? false);
+    expect(existsSync(join(tmpEnvDir, "retried"))).toBe(true);
+    expect(reports().at(-1)).toBe(
+      "agent report --agent codex attention --kind question --question Any constraints? --options [] --request-id retry",
+    );
   });
 
   it("reports a transcript question and resumes after its answer", async () => {
