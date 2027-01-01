@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.3.7](https://github.com/pragma-sh/pragma/compare/pi-plugin-v1.3.6...pi-plugin-v1.3.7) (2027-01-01)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * devDependencies
+    * @pragma-sh/plugin bumped to 1.12.0
+    * @pragma-sh/sdk bumped to 1.12.0
+    * @pragma-sh/watcher-kit bumped to 1.12.0
+
 ## [1.3.6](https://github.com/pragma-sh/pragma/compare/pi-plugin-v1.3.5...pi-plugin-v1.3.6) (2027-01-01)
 
 

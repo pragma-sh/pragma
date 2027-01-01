@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.2.9](https://github.com/pragma-sh/pragma/compare/prime-agent-plugin-v1.2.8...prime-agent-plugin-v1.2.9) (2027-01-01)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * devDependencies
+    * @pragma-sh/pi-plugin bumped to 1.3.7
+
 ## [1.2.8](https://github.com/pragma-sh/pragma/compare/prime-agent-plugin-v1.2.7...prime-agent-plugin-v1.2.8) (2027-01-01)
 
 

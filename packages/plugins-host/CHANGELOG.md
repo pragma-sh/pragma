@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.12.0](https://github.com/pragma-sh/pragma/compare/plugins-host-v1.11.0...plugins-host-v1.12.0) (2027-01-01)
+
+
+### Miscellaneous Chores
+
+* **plugins-host:** Synchronize desktop versions
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @pragma-sh/constants bumped to 1.12.0
+    * @pragma-sh/plugin bumped to 1.12.0
+    * @pragma-sh/sdk bumped to 1.12.0
+    * @pragma-sh/sidecar-kit bumped to 1.12.0
+
 ## [1.11.0](https://github.com/pragma-sh/pragma/compare/plugins-host-v1.10.0...plugins-host-v1.11.0) (2027-01-01)
 
 

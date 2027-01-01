@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.12.0](https://github.com/pragma-sh/pragma/compare/pragma-core-v1.11.0...pragma-core-v1.12.0) (2027-01-01)
+
+
+### Miscellaneous Chores
+
+* **pragma-core:** Synchronize desktop versions
+
 ## [1.11.0](https://github.com/pragma-sh/pragma/compare/pragma-core-v1.10.0...pragma-core-v1.11.0) (2027-01-01)
 
 

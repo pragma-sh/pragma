@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.12.0](https://github.com/pragma-sh/pragma/compare/scratchpad-v1.11.0...scratchpad-v1.12.0) (2027-01-01)
+
+
+### Miscellaneous Chores
+
+* **scratchpad:** Synchronize desktop versions
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @pragma-sh/sdk bumped from ^1.11.0 to ^1.12.0
+
 ## [1.11.0](https://github.com/pragma-sh/pragma/compare/scratchpad-v1.10.0...scratchpad-v1.11.0) (2027-01-01)
 
 

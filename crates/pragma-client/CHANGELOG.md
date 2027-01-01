@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.12.0](https://github.com/pragma-sh/pragma/compare/pragma-client-v1.11.0...pragma-client-v1.12.0) (2027-01-01)
+
+
+### Miscellaneous Chores
+
+* **pragma-client:** Synchronize desktop versions
+
 ## [1.11.0](https://github.com/pragma-sh/pragma/compare/pragma-client-v1.10.0...pragma-client-v1.11.0) (2027-01-01)
 
 

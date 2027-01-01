@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.2.9](https://github.com/pragma-sh/pragma/compare/junie-plugin-v1.2.8...junie-plugin-v1.2.9) (2027-01-01)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * devDependencies
+    * @pragma-sh/plugin bumped to 1.12.0
+    * @pragma-sh/watcher-kit bumped to 1.12.0
+
 ## [1.2.8](https://github.com/pragma-sh/pragma/compare/junie-plugin-v1.2.7...junie-plugin-v1.2.8) (2027-01-01)
 
 
