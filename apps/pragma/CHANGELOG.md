@@ -1,5 +1,32 @@
 # Changelog
 
+## [1.11.0](https://github.com/pragma-sh/pragma/compare/pragma-v1.10.0...pragma-v1.11.0) (2027-01-01)
+
+
+### Features
+
+* **pragma:** list agents in the menu bar and badge the dock ([6816b00](https://github.com/pragma-sh/pragma/commit/6816b002e6ed83824a013ced3eff9df7999504f2))
+* **pragma:** list agents in the menu bar and badge the dock ([a55eae9](https://github.com/pragma-sh/pragma/commit/a55eae9056e6bd8d773d26a8d52801384f73aaf0))
+
+
+### Bug Fixes
+
+* **ci:** stabilize script settings tests and satisfy Clippy ([449af86](https://github.com/pragma-sh/pragma/commit/449af868291372c7cc1b9929b22217f35db98996))
+* keep Codex status current and restore question and computer-use alerts ([7d34c13](https://github.com/pragma-sh/pragma/commit/7d34c133a5339914aff1ca054a19f4a84c08311a))
+* keep Codex status current and restore question and computer-use alerts ([bdf005f](https://github.com/pragma-sh/pragma/commit/bdf005fc578af682185369acff20aa65dbf2e49f))
+* **pragma:** keep script edits made as the settings lists appear ([dbbb61e](https://github.com/pragma-sh/pragma/commit/dbbb61e5f9dd8e7355fc881379912386115c3f4c))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @pragma-sh/constants bumped to 1.11.0
+    * @pragma-sh/plugin bumped to 1.11.0
+    * @pragma-sh/scratchpad bumped to 1.11.0
+    * @pragma-sh/scratchpad-viewer bumped to 1.11.0
+    * @pragma-sh/sdk bumped to 1.11.0
+
 ## [1.10.0](https://github.com/pragma-sh/pragma/compare/pragma-v1.9.0...pragma-v1.10.0) (2026-12-17)
 
 

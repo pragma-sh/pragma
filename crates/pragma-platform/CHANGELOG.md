@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.11.0](https://github.com/pragma-sh/pragma/compare/pragma-platform-v1.10.0...pragma-platform-v1.11.0) (2027-01-01)
+
+
+### Features
+
+* **pragma:** list agents in the menu bar and badge the dock ([6816b00](https://github.com/pragma-sh/pragma/commit/6816b002e6ed83824a013ced3eff9df7999504f2))
+* **pragma:** list agents in the menu bar and badge the dock ([a55eae9](https://github.com/pragma-sh/pragma/commit/a55eae9056e6bd8d773d26a8d52801384f73aaf0))
+
 ## [1.10.0](https://github.com/pragma-sh/pragma/compare/pragma-platform-v1.9.0...pragma-platform-v1.10.0) (2026-12-17)
 
 
