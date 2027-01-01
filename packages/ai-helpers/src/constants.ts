@@ -98,6 +98,15 @@ export const PICK_MODEL = {
   },
 } as const;
 
+/** Account-scoped model discovery for pi's ChatGPT subscription transport. */
+export const CODEX_CATALOG = {
+  provider: "openai-codex",
+  baseUrl: "https://chatgpt.com/backend-api",
+  // Codex uses the client's protocol version to filter incompatible entries.
+  clientVersion: "0.180.0",
+  timeoutMs: 2500,
+} as const;
+
 /** Bounds on the shared model-fallback loop in `runPromptWithFallback`. */
 export const RUN_FALLBACK = {
   /**

@@ -1,4 +1,4 @@
-import type { AgentReportPayload, AgentStatus } from "@pragma-sh/constants";
+import type { AgentReportPayload, ComputerApproval } from "@pragma-sh/constants";
 import {
   isPermissionGranted,
   requestPermission,
@@ -36,15 +36,10 @@ let agentNameByIdPromise: Promise<Map<string, string>> | null = null;
 // The daemon replays its full status snapshot on every reconnect, and keeps a
 // `done` until the agent moves on, so without this latch a reconnect would
 // re-fire "finished" notifications the user already saw.
-const alertedStatusByKey = new Map<string, AgentStatus>();
+const alertedStatusByKey = new Map<string, string>();
 
 function statusLatchKey(payload: AgentReportPayload): string {
-  return [
-    payload.worktreeId,
-    payload.tabId,
-    payload.agent,
-    payload.attentionKind === "command" ? (payload.requestId ?? "") : "",
-  ].join("\u0000");
+  return [payload.worktreeId, payload.tabId, payload.agent].join("\u0000");
 }
 
 /**
@@ -54,13 +49,13 @@ function statusLatchKey(payload: AgentReportPayload): string {
  * {@link releaseAlertLatch} when the agent starts running or is cleared.
  */
 export function shouldAlertForStatus(payload: AgentReportPayload): boolean {
-  return alertedStatusByKey.get(statusLatchKey(payload)) !== payload.status;
+  return alertedStatusByKey.get(statusLatchKey(payload)) !== alertKey(payload);
 }
 
 /** Records that `payload.status` has been surfaced (alerted or seen on screen). */
 export function latchAlertedStatus(payload: AgentReportPayload): void {
   if (payload.status) {
-    alertedStatusByKey.set(statusLatchKey(payload), payload.status);
+    alertedStatusByKey.set(statusLatchKey(payload), alertKey(payload));
   }
 }
 
@@ -119,7 +114,8 @@ export async function alertAgent(payload: AgentReportPayload, options: AgentAler
   }
   recentAlertAtByKey.set(key, now);
   const settings = await agentStatusSettings(options.projectId);
-  await playAlertSound(settings, options.projectId);
+  // A suspended audio context can wait for user interaction indefinitely.
+  void playAlertSound(settings, options.projectId);
   const agentName = await displayNameForAgent(payload.agent);
   const title = agentAlertTitle(payload, agentName);
   const description = agentAlertBody(options.location);
@@ -144,29 +140,49 @@ export async function alertAgent(payload: AgentReportPayload, options: AgentAler
   if (!settings.notificationsEnabled) {
     return;
   }
+  await notifyInBackground(
+    title,
+    description,
+    options.projectId || options.onGoTo
+      ? { projectId: options.projectId, worktreeId: payload.worktreeId, tabId: payload.tabId }
+      : undefined,
+  );
+}
+
+/** The approval dialog is already interactive. Keep sensitive control details inside it. */
+export async function alertComputerApproval(approval: ComputerApproval, projectId?: string) {
+  const settings = await agentStatusSettings(projectId);
+  if (approval.expiresAt <= Date.now()) return;
+  void playAlertSound(settings, projectId);
+  if (!settings.notificationsEnabled || (await isAppFocused())) return;
+  const { worktreeId, tabId } = approval.caller;
+  await notifyInBackground(
+    approval.sensitive ? "Computer use needs approval" : approval.reason,
+    "Open Pragma to review the request.",
+    worktreeId && tabId ? { projectId, worktreeId, tabId } : undefined,
+  );
+}
+
+async function notifyInBackground(
+  title: string,
+  body: string,
+  destination?: { projectId?: string; worktreeId: string; tabId: string },
+) {
   try {
-    if (await ensureNotificationPermission()) {
-      let nativeShown = false;
-      if (options.projectId || options.onGoTo) {
-        try {
-          nativeShown = await showAgentNotification(
-            title,
-            description,
-            options.projectId ?? null,
-            payload.worktreeId,
-            payload.tabId,
-          );
-        } catch {
-          nativeShown = false;
-        }
-      }
-      if (nativeShown) {
-        return;
-      }
-      sendNotification({ title, body: description });
+    if (!(await ensureNotificationPermission())) return;
+    if (destination) {
+      const shown = await showAgentNotification(
+        title,
+        body,
+        destination.projectId ?? null,
+        destination.worktreeId,
+        destination.tabId,
+      ).catch(() => false);
+      if (shown) return;
     }
+    sendNotification({ title, body });
   } catch {
-    // System notification support is best-effort; the chime has already played.
+    // System notifications are best-effort.
   }
 }
 
@@ -384,8 +400,7 @@ function alertKey(payload: AgentReportPayload): string {
     payload.agent,
     payload.status,
     payload.attentionKind ?? "",
-    // A new command is a distinct approval even when the tab/agent match a prior
-    // one, so key on requestId too — otherwise a second command would dedupe.
+    // Consecutive questions and commands can arrive without an intervening running report.
     payload.requestId ?? "",
   ].join("\u0000");
 }

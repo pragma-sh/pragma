@@ -12,6 +12,7 @@ import {
   type SetStateAction,
 } from "react";
 import { useProjectSwitchScripts } from "@/hooks/use-project-switch-scripts";
+import { useWindowFocused } from "@/lib/window-focus";
 import { isMiniSessionId } from "@/lib/mini-window";
 import { useRequiredContext } from "@/lib/context";
 
@@ -2004,7 +2005,7 @@ function recordAgentBackLocation(
     return;
   }
   // `activeTabByWorktree` is only written by an explicit tab switch, so fall
-  // back to the worktree's first tab (matching `isTabCurrentlyViewed`) —
+  // back to the worktree's first tab —
   // otherwise a jump from a worktree the user never re-tabbed records no
   // back location and the "Go back" button never appears.
   const currentTabId =
@@ -2180,7 +2181,6 @@ interface AgentReportContext {
   markAgentsSeen: (tabId: string) => Promise<void>;
   latchAlertedStatus: (payload: AgentReportPayload) => void;
   releaseAlertLatch: (payload: AgentReportPayload) => void;
-  isTabCurrentlyViewed: (tabId: string) => boolean;
   shouldAlertForStatus: (payload: AgentReportPayload) => boolean;
   resolveProjectForWorktree: (worktreeId: string) => Promise<string | null>;
   describeAgentLocation: (
@@ -2224,22 +2224,25 @@ function latchSeenAgentCompletion(payload: AgentReportPayload, ctx: AgentReportC
 /** Alerts an unseen attention/done at most once per status occurrence. */
 function alertUnseenAgentStatus(payload: AgentReportPayload, ctx: AgentReportContext): void {
   if (
-    !ctx.isTabCurrentlyViewed(payload.tabId) &&
+    !ctx.visibleTabIdsRef.current.has(payload.tabId) &&
     (payload.status === "attention" || payload.status === "done") &&
     ctx.shouldAlertForStatus(payload)
   ) {
     ctx.latchAlertedStatus(payload);
-    void ctx.resolveProjectForWorktree(payload.worktreeId).then((projectId) => {
-      const onGoTo = projectId
-        ? () => void ctx.navigateToAgentLocation(projectId, payload.worktreeId, payload.tabId)
-        : undefined;
-      void ctx.alertAgent(payload, {
-        projectId: projectId ?? undefined,
-        location: ctx.describeAgentLocation(projectId, payload.worktreeId, payload.tabId),
-        onGoTo,
+    void ctx
+      .resolveProjectForWorktree(payload.worktreeId)
+      .catch(() => null)
+      .then((projectId) => {
+        const onGoTo = projectId
+          ? () => void ctx.navigateToAgentLocation(projectId, payload.worktreeId, payload.tabId)
+          : undefined;
+        void ctx.alertAgent(payload, {
+          projectId: projectId ?? undefined,
+          location: ctx.describeAgentLocation(projectId, payload.worktreeId, payload.tabId),
+          onGoTo,
+        });
+        return undefined;
       });
-      return undefined;
-    });
   }
 }
 
@@ -2575,7 +2578,6 @@ function useWorktreeResolution(
     worktreeId: string,
     tabId: string,
   ) => AgentAlertLocation;
-  isTabCurrentlyViewed: (tabId: string) => boolean;
 } {
   const resolveProjectForWorktree = useCallback(
     async (worktreeId: string) => {
@@ -2614,32 +2616,11 @@ function useWorktreeResolution(
     [stateRef],
   );
 
-  const isTabCurrentlyViewed = useCallback(
-    (tabId: string) => {
-      const current = stateRef.current;
-      const projectId = current.selectedProjectId;
-      const worktreeId = projectId ? current.selectedWorktreeByProject[projectId] : null;
-      if (!worktreeId) {
-        return false;
-      }
-      const activeTabId =
-        current.activeTabByWorktree[worktreeId] ??
-        current.tabs.find((tab) => tab.worktreeId === worktreeId)?.id ??
-        null;
-      return activeTabId === tabId;
-    },
-    [stateRef],
-  );
-
-  return { resolveProjectForWorktree, describeAgentLocation, isTabCurrentlyViewed };
+  return { resolveProjectForWorktree, describeAgentLocation };
 }
 
 /** Subscribes to agent status/reset/cli-path/notification events and routes them. */
-function useAgentStatusListeners(
-  reportCtx: Omit<AgentReportContext, "visibleTabIdsRef"> & {
-    visibleTabIdsRef: RefObject<Set<string>>;
-  },
-): void {
+function useAgentStatusListeners(reportCtx: AgentReportContext): void {
   const { navigateToAgentLocation } = reportCtx;
   useEffect(() => {
     let cancelled = false;
@@ -3801,22 +3782,9 @@ function useWorktreeMruPersistence(state: WorkspaceState, didHydrateRef: RefObje
   }, [didHydrateRef, worktreeId]);
 }
 
-/** Latches seen attention/done statuses for a tab, clears its green dot, marks seen. */
-function latchAndClearSeenTab(tabId: string): void {
-  let hasDone = false;
-  for (const entry of agentStatusesForTab(tabId)) {
-    if (entry.status === "attention" || entry.status === "done") {
-      latchAlertedStatus({
-        worktreeId: entry.worktreeId,
-        tabId,
-        agent: entry.agent,
-        status: entry.status,
-      });
-    }
-    if (entry.status === "done") {
-      hasDone = true;
-    }
-  }
+/** Reports were latched on arrival with their request ids. Acknowledge visible completions. */
+function clearSeenTab(tabId: string): void {
+  const hasDone = agentStatusesForTab(tabId).some((entry) => entry.status === "done");
   clearDoneStatusForTab(tabId);
   if (hasDone) {
     void markAgentsSeen(tabId);
@@ -3830,7 +3798,7 @@ function latchAndClearSeenTab(tabId: string): void {
 function useVisibleTabAgentSeen(visibleTabIds: Set<string>): void {
   useEffect(() => {
     for (const tabId of visibleTabIds) {
-      latchAndClearSeenTab(tabId);
+      clearSeenTab(tabId);
     }
   }, [visibleTabIds]);
 }
@@ -4441,8 +4409,11 @@ function useAgentManagement({
     navigateToAgentLocation,
     goBackFromAgent,
   } = useAgentNavigation(stateRef, dispatch);
-  const { resolveProjectForWorktree, describeAgentLocation, isTabCurrentlyViewed } =
-    useWorktreeResolution(stateRef, worktreeProjectIdRef, dispatch);
+  const { resolveProjectForWorktree, describeAgentLocation } = useWorktreeResolution(
+    stateRef,
+    worktreeProjectIdRef,
+    dispatch,
+  );
   // Renames the hosting tab to the agent-reported session name. User renames
   // win; the persisted title update leaves `userRenamed` untouched.
   const applySessionName = useCallback(
@@ -4467,7 +4438,6 @@ function useAgentManagement({
     markAgentsSeen,
     latchAlertedStatus,
     releaseAlertLatch,
-    isTabCurrentlyViewed,
     shouldAlertForStatus,
     resolveProjectForWorktree,
     describeAgentLocation,
@@ -4684,8 +4654,10 @@ function useWorkspaceActions({
     setRunScriptsConfigError,
   );
 
+  const focused = useWindowFocused();
   const visibleTabIds = useMemo(() => {
     const ids = new Set<string>();
+    if (!focused) return ids;
     if (activeTabId) {
       ids.add(activeTabId);
     }
@@ -4695,7 +4667,7 @@ function useWorkspaceActions({
       }
     }
     return ids;
-  }, [activeTabId, splitRoot]);
+  }, [activeTabId, focused, splitRoot]);
   visibleTabIdsRef.current = visibleTabIds;
 
   useVisibleTabAgentSeen(visibleTabIds);

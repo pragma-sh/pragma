@@ -127,6 +127,8 @@ fresh connection was hung up on. Never accept or bind the server socket outside
    Its dismissal is cosmetic and must never cancel or initiate recovery.
 7. **Agent model discovery parsing belongs to plugins.** Plugin agents provide static models or
    async model providers; host-specific parsing must not be added to Rust/Tauri IPC.
+   Built-in AI uses the separate pi account in `packages/ai-helpers`. Keep its Codex
+   catalog lookup in `codex-models.ts` and all prompt retries in `session.ts`.
 8. **Sweeping refactors for clarity are welcome** — this project is early.
 
 Full details: see `AGENTS.md` at the repo root.

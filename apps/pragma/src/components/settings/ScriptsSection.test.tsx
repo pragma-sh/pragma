@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const readProjectScriptsFile = vi.hoisted(() => vi.fn());
@@ -26,13 +26,17 @@ describe("ProjectScriptsSection", () => {
   });
 
   it("saves one list and keeps the rest of the file as written", async () => {
-    render(<ProjectScriptsSection projectId="p" projectName="repo" />);
-    const setup = await screen.findByDisplayValue("bun install");
+    await act(async () => {
+      render(<ProjectScriptsSection projectId="p" projectName="repo" />);
+    });
+    const setup = screen.getByDisplayValue("bun install");
 
     fireEvent.change(setup, { target: { value: "bun install\n\n  cargo fetch  " } });
-    fireEvent.blur(setup);
+    await act(async () => {
+      fireEvent.blur(setup);
+    });
 
-    await waitFor(() => expect(writeProjectScriptsFile).toHaveBeenCalledTimes(1));
+    expect(writeProjectScriptsFile).toHaveBeenCalledTimes(1);
     const [projectId, contents] = writeProjectScriptsFile.mock.calls[0] as unknown as [
       string,
       string,
@@ -42,13 +46,17 @@ describe("ProjectScriptsSection", () => {
   });
 
   it("drops a list's key when it is cleared", async () => {
-    render(<ProjectScriptsSection projectId="p" projectName="repo" />);
-    const teardown = await screen.findByDisplayValue("docker compose down");
+    await act(async () => {
+      render(<ProjectScriptsSection projectId="p" projectName="repo" />);
+    });
+    const teardown = screen.getByDisplayValue("docker compose down");
 
     fireEvent.change(teardown, { target: { value: "  " } });
-    fireEvent.blur(teardown);
+    await act(async () => {
+      fireEvent.blur(teardown);
+    });
 
-    await waitFor(() => expect(writeProjectScriptsFile).toHaveBeenCalled());
+    expect(writeProjectScriptsFile).toHaveBeenCalledTimes(1);
     const contents = (writeProjectScriptsFile.mock.calls[0] as unknown as [string, string])[1];
     expect(JSON.parse(contents)).not.toHaveProperty("teardown");
   });
@@ -78,16 +86,20 @@ describe("ProjectScriptsSection", () => {
     fireEvent.change(teardown, { target: { value: "docker compose stop" } });
 
     expect(teardown).toHaveValue("docker compose stop");
-    fireEvent.blur(teardown);
-    await waitFor(() => expect(writeProjectScriptsFile).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      fireEvent.blur(teardown);
+    });
+    expect(writeProjectScriptsFile).toHaveBeenCalledTimes(1);
   });
 
   it("shows a broken file instead of offering to overwrite it", async () => {
     readProjectScriptsFile.mockResolvedValue({ exists: true, contents: "{ nope", path: "x" });
 
-    render(<ProjectScriptsSection projectId="p" projectName="repo" />);
+    await act(async () => {
+      render(<ProjectScriptsSection projectId="p" projectName="repo" />);
+    });
 
-    expect(await screen.findByText("scripts.json needs attention")).toBeInTheDocument();
+    expect(screen.getByText("scripts.json needs attention")).toBeInTheDocument();
     expect(screen.queryByRole("textbox")).toBeNull();
   });
 });
