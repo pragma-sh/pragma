@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.11.0](https://github.com/pragma-sh/pragma/compare/pragma-server-v1.10.0...pragma-server-v1.11.0) (2027-01-01)
+
+
+### Bug Fixes
+
+* **ai-helpers:** adapt built-in AI to Codex model and subscription changes ([09af64e](https://github.com/pragma-sh/pragma/commit/09af64e572d576401fd4d3760ce133e980e820d5))
+* **ci:** stabilize script settings tests and satisfy Clippy ([449af86](https://github.com/pragma-sh/pragma/commit/449af868291372c7cc1b9929b22217f35db98996))
+* **pragma-server:** pass the watcher retention predicate by value ([50395b4](https://github.com/pragma-sh/pragma/commit/50395b452ba6779b02293a4d19dc309b4a86cda2))
+
 ## [1.10.0](https://github.com/pragma-sh/pragma/compare/pragma-server-v1.9.0...pragma-server-v1.10.0) (2026-12-17)
 
 

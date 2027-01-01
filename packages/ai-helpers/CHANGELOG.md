@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.11.0](https://github.com/pragma-sh/pragma/compare/ai-helpers-v1.10.0...ai-helpers-v1.11.0) (2027-01-01)
+
+
+### Bug Fixes
+
+* **ai-helpers:** adapt built-in AI to Codex model and subscription changes ([09af64e](https://github.com/pragma-sh/pragma/commit/09af64e572d576401fd4d3760ce133e980e820d5))
+* **ai-helpers:** adapt built-in AI to Codex model and subscription changes ([8c3eea3](https://github.com/pragma-sh/pragma/commit/8c3eea3a18d9e262fc86b65d70d3dc7bf71f1b94))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @pragma-sh/constants bumped to 1.11.0
+    * @pragma-sh/sidecar-kit bumped to 1.11.0
+
 ## [1.10.0](https://github.com/pragma-sh/pragma/compare/ai-helpers-v1.9.0...ai-helpers-v1.10.0) (2026-12-17)
 
 

@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.10.0](https://github.com/pragma-sh/pragma/compare/www-v1.9.1...www-v1.10.0) (2027-01-01)
+
+
+### Features
+
+* **pragma:** list agents in the menu bar and badge the dock ([6816b00](https://github.com/pragma-sh/pragma/commit/6816b002e6ed83824a013ced3eff9df7999504f2))
+* **pragma:** list agents in the menu bar and badge the dock ([a55eae9](https://github.com/pragma-sh/pragma/commit/a55eae9056e6bd8d773d26a8d52801384f73aaf0))
+
+
+### Bug Fixes
+
+* **ai-helpers:** adapt built-in AI to Codex model and subscription changes ([09af64e](https://github.com/pragma-sh/pragma/commit/09af64e572d576401fd4d3760ce133e980e820d5))
+* **ai-helpers:** adapt built-in AI to Codex model and subscription changes ([8c3eea3](https://github.com/pragma-sh/pragma/commit/8c3eea3a18d9e262fc86b65d70d3dc7bf71f1b94))
+* keep Codex status current and restore question and computer-use alerts ([7d34c13](https://github.com/pragma-sh/pragma/commit/7d34c133a5339914aff1ca054a19f4a84c08311a))
+* keep Codex status current and restore question and computer-use alerts ([bdf005f](https://github.com/pragma-sh/pragma/commit/bdf005fc578af682185369acff20aa65dbf2e49f))
+
 ## [1.9.1](https://github.com/pragma-sh/pragma/compare/www-v1.9.0...www-v1.9.1) (2026-12-11)
 
 

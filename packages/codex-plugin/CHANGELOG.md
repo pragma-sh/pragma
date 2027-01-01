@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.3.8](https://github.com/pragma-sh/pragma/compare/codex-plugin-v1.3.7...codex-plugin-v1.3.8) (2027-01-01)
+
+
+### Bug Fixes
+
+* **codex-plugin:** serialize watcher delivery with the Stop hook ([7d5bd36](https://github.com/pragma-sh/pragma/commit/7d5bd36f1fa6c7fac3ba589773d8e14c49aa0a0a))
+* keep Codex status current and restore question and computer-use alerts ([7d34c13](https://github.com/pragma-sh/pragma/commit/7d34c133a5339914aff1ca054a19f4a84c08311a))
+* keep Codex status current and restore question and computer-use alerts ([bdf005f](https://github.com/pragma-sh/pragma/commit/bdf005fc578af682185369acff20aa65dbf2e49f))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * devDependencies
+    * @pragma-sh/plugin bumped to 1.11.0
+    * @pragma-sh/watcher-kit bumped to 1.11.0
+
 ## [1.3.7](https://github.com/pragma-sh/pragma/compare/codex-plugin-v1.3.6...codex-plugin-v1.3.7) (2026-12-17)
 
 
