@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.12.0](https://github.com/pragma-sh/pragma/compare/create-pragma-plugin-v1.11.0...create-pragma-plugin-v1.12.0) (2027-01-01)
+
+
+### Miscellaneous Chores
+
+* **create-pragma-plugin:** Synchronize desktop versions
+
 ## [1.11.0](https://github.com/pragma-sh/pragma/compare/create-pragma-plugin-v1.10.0...create-pragma-plugin-v1.11.0) (2027-01-01)
 
 

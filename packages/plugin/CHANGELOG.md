@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.12.0](https://github.com/pragma-sh/pragma/compare/plugin-v1.11.0...plugin-v1.12.0) (2027-01-01)
+
+
+### Miscellaneous Chores
+
+* **plugin:** Synchronize desktop versions
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @pragma-sh/constants bumped from ^1.11.0 to ^1.12.0
+    * @pragma-sh/sdk bumped from ^1.11.0 to ^1.12.0
+
 ## [1.11.0](https://github.com/pragma-sh/pragma/compare/plugin-v1.10.0...plugin-v1.11.0) (2027-01-01)
 
 

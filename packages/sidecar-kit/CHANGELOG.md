@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.12.0](https://github.com/pragma-sh/pragma/compare/sidecar-kit-v1.11.0...sidecar-kit-v1.12.0) (2027-01-01)
+
+
+### Miscellaneous Chores
+
+* **sidecar-kit:** Synchronize desktop versions
+
 ## [1.11.0](https://github.com/pragma-sh/pragma/compare/sidecar-kit-v1.10.0...sidecar-kit-v1.11.0) (2027-01-01)
 
 
