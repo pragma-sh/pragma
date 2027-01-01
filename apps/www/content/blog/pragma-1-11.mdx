@@ -1,0 +1,42 @@
+---
+title: "Pragma 1.11: See which agent needs you"
+description: Your agents now live in the menu bar, with the ones waiting for you at the top. The Dock icon counts them, and alerts reach you in more of the moments you would have missed.
+date: "2027-01-01"
+tags: [release]
+cover:
+  src: /blog/pragma-1-11.png
+  alt: Illustration of a Mac desktop with Pragma's menu bar list open, showing two agents that need attention, one waiting for review, and two running, beside a Codex notification and a Dock icon with a badge of 2
+---
+
+When several agents are working at once, the slow part is often you: one of them asked a question ten minutes ago, and you were in another app. **Pragma 1.11** makes that harder to miss.
+
+## Your agents in the menu bar
+
+Pragma now keeps an icon in the macOS menu bar, the Windows system tray, or the Linux panel. Click it to see the agents from all your projects, in the order they need you:
+
+1. **Needs attention:** an agent asked a question or wants a command approved.
+2. **Waiting for review:** an agent finished, and you haven't opened its tab yet.
+3. **Running:** agents working right now.
+
+On macOS and Windows, each agent has the same status dot, activity, and progress bar as in the sidebar. On Linux, the list is a plain menu with one line per agent. Click an agent and Pragma opens on its tab.
+
+The picture above is an illustration with sample projects, built from the app's own menu bar list.
+
+## A count on the Dock
+
+On macOS, the Dock icon shows how many agents need your attention, and the same number sits beside the menu bar icon. Finished and running agents don't add to it, so a badge always means someone is waiting on you. It drops as soon as you answer.
+
+## Alerts that reach you
+
+We also fixed several cases where an alert should have arrived and didn't:
+
+- **The tab you left open.** If Pragma is in the background, you now get a system notification even when the agent is in the selected tab. Before, Pragma assumed you were looking at it.
+- **Back-to-back questions.** When an agent asks a second question right after the first, the second one alerts you too.
+- **Codex questions.** Codex can ask something and keep working. Those questions now mark the agent as needing attention until you reply. This one needs the latest Codex plugin.
+- **Computer use approvals.** A request to control an app now plays your alert sound, and sends a notification if Pragma is in the background. Clicking the notification brings you to Pragma to review it; it never grants access.
+
+You can turn notifications off or choose your own sound, globally or per project, in **Settings → Agent Status**. The [menu bar and alerts guide](/docs/user-guide/theming#agent-alert-sounds) has the details, including what Linux desktops need to show the icon.
+
+## Get 1.11
+
+[Download Pragma 1.11](/downloads) for macOS, Windows, or Linux, or let the app update itself.
